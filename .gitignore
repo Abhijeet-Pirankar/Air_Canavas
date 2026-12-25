@@ -1,0 +1,9 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.idea/
+node_modules/
+Air_Canvas UI/
+Air_Canvas UI/frontend/node_modules/
+Air_Canvas UI/exports/
