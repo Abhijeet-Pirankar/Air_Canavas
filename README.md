@@ -3,11 +3,12 @@
 Air Canvas is a virtual drawing application built using Python, OpenCV, and MediaPipe.
 
 ## Features
-- Draw in the air using real-time hand gesture tracking
-- Compact dark-glass floating toolbar with hover and pinch-click states
+- Draw in the air using real-time multi-finger hand tracking **or** draw with mouse + keyboard shortcuts
+- Compact dark-glass floating toolbar with hover highlights and `44x44+` hitboxes
 - Multiple drawing tools: Draw, Eraser, Spray, Crayon
 - 8-color swatch bar with selectable hitboxes and horizontal brush-size slider (`2–40 px`)
-- Pinch-to-zoom canvas (`0.6x`–`2.5x`) and live FPS / status HUD
+- Pinch-to-zoom canvas (`0.6x`–`2.5x`), live FPS / mode HUD, and toggleable help overlay (`H`)
+- Non-blocking resizable window (`WINDOW_NORMAL`, capped to 30 FPS) with in-window save card
 - Save drawings as PNG images and export contours to a 3D viewer
 
 ## Technologies Used
@@ -44,28 +45,48 @@ Or run directly without activating:
 .venv\Scripts\python.exe air_canvas.py
 ```
 
-## UI & Gestures
-- **Floating Toolbar**: Compact `520x70` dark-glass pill bar (`DRAW`, `ERASE`, `SPRAY`, `CRAYON`, `COLOR`, `SIZE`, `SAVE`) with hover highlight and cyan active indicator.
-- **Color Swatches & Size Slider**: Clickable 8-color swatch strip (bottom-right) and horizontal brush-size bar (`2–40 px`) below the toolbar when `SIZE` is toggled.
-- **Status HUD**: Bottom-left pill showing active tool, gesture state, brush size, color dot, zoom level, and FPS (`cv2.getTickCount`).
-- **One-Euro Smoothing**: Uses a One-Euro filter blended with a 5-point weighted history plus 3-frame gesture debouncing to eliminate jitter and flicker while keeping strokes responsive.
-- **Rotation-Invariant Gestures** (computed via wrist-relative `MCP-PIP-TIP` vector angles in `RunningMode.VIDEO`):
-  - **Index finger up only** → `DRAW` with the active tool (or drag the `SIZE` slider when open)
-  - **Index + middle fingers up** → `SELECT` (hover toolbar pills & color swatches; drawing paused)
-  - **Thumb + index pinch (`< 30 px`) while in `SELECT`** → `CLICK` / activate the hovered pill or color swatch
-  - **Index + middle + ring fingers up** → `ZOOM` (pinch thumb-index distance to zoom `0.6x`–`2.5x`)
-  - **All 5 fingers up (open palm)** → `PAUSE` (lift pen)
+## Controls
 
-## Keyboard Shortcuts
-- `R`: Reset canvas, zoom, and active tool
-- `3`: Extract the drawing's contour to `points.json` and open the 3D viewer
-- `Q`: Quit
+### Keyboard Shortcuts (Always Active)
+
+| Key | Action |
+| --- | --- |
+| `D` | Draw tool |
+| `E` | Eraser tool |
+| `S` | Spray tool |
+| `C` | Crayon tool |
+| `B` | Cycle through the 8 drawing colors |
+| `+` / `-` | Increase / decrease brush size (`2–40 px`) |
+| `Z` / `X` | Zoom in / out (`0.6x`–`2.5x`) |
+| `P` | Save PNG (opens in-window save card) |
+| `3` | Extract drawing contour to `points.json` and open 3D viewer |
+| `R` | Reset canvas, zoom, and active tool |
+| `M` | Toggle Mouse Mode ON / OFF |
+| `H` | Toggle Help overlay |
+| `Q` / `Esc` | Quit |
+
+### Mouse Mode
+Press **`M`** to toggle Mouse Mode (shown in the top-right badge and bottom-left HUD). When Mouse Mode is ON — or whenever no hand is detected — you can control the entire app with the mouse:
+- **Left click & drag on canvas**: Draw with the active tool, color, and brush size
+- **Click any toolbar pill**: Select `DRAW`, `ERASE`, `SPRAY`, `CRAYON`, `COLOR`, toggle `SIZE` slider, or `SAVE`
+- **Click a color circle**: Pick the drawing color
+- **Click & drag the size slider knob**: Adjust brush size (`2–40 px`)
+
+### Finger Gestures
+Tracking runs in MediaPipe `RunningMode.VIDEO` with monotonic timestamps, `0.6` detection/presence/tracking confidence, 10-frame landmark persistence, One-Euro + 5-point weighted smoothing, and 3-frame gesture debouncing. Finger extension uses the vector angle between `MCP→PIP` and `PIP→TIP` (`< 45°` and tip above pip).
+
+- **Index finger up only** → `DRAW` with the active tool (or drag the `SIZE` slider when open)
+- **Index + middle fingers up** → `SELECT` (hover toolbar pills & color swatches; drawing paused)
+- **Thumb + index pinch (`< 35 px`, normalized)** → `CLICK` / activate the hovered pill or swatch
+- **Index + middle + ring fingers up** → `ZOOM` (pinch thumb-index distance to zoom `0.6x`–`2.5x`)
+- **All 5 fingers up (open palm)** → `PAUSE` (lift pen)
+- **Fist (all fingers down)** → `IDLE`
 
 ## Save & 3D Viewer
-Select **SAVE** in the toolbar to save your drawing as `aircanvas_<n>.png` and open the modern dark save card with clickable pills:
+Select **SAVE** in the toolbar (or press **`P`**) to save `aircanvas_<n>.png` and display the in-window dark save card:
 - **Convert to 3D (`3`)**: Extract contour points into `points.json` and open `http://localhost:8000/viewer.html`
 - **Quit (`Q`)**: Exit the app
-- **`Esc` / `C`**: Close the card and keep drawing
+- **`C`**: Dismiss the card and continue drawing
 
 *(The 3D viewer requires internet access to load Three.js from `esm.sh`.)*
 
@@ -74,7 +95,8 @@ Select **SAVE** in the toolbar to save your drawing as `aircanvas_<n>.png` and o
   ```powershell
   pip install mediapipe==0.10.21
   ```
-- **Webcam fails to open**: verify camera permissions in Windows Settings and close other apps using the camera.
+- **Window freeze on minimize / maximize / resize**: The app now uses a single persistent `WINDOW_NORMAL` window (`1280×720`), keeps `cv2.waitKey(1)` pumping every iteration, skips processing while minimized, caps the loop to ~30 FPS, and renders the save card inside the main window instead of opening/destroying extra windows. If OpenCV still stalls on a specific GPU/driver, press `Q` or close via the window `X` button.
+- **Camera not detected (`VideoCapture(0)` failed)**: Check Windows camera privacy permissions (*Settings → Privacy & security → Camera*), ensure no other app (Zoom/Teams/browser) holds the webcam, and reconnect USB cameras if external.
 
 ## Author
 

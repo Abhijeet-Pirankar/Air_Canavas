@@ -1,18 +1,28 @@
 """
 Air Canvas — Modern OpenCV + MediaPipe Hand-Tracking Drawing App.
 
-Gesture States (debounced over 3 consecutive frames):
-  - DRAW   : Index finger extended only               -> Draw with active tool / drag size slider
-  - SELECT : Index + middle fingers extended          -> Hover toolbar & color swatches (pen lifted)
-  - CLICK  : Thumb + index pinch (< 30 px) in SELECT  -> Activate hovered toolbar pill or color swatch
-  - ZOOM   : Index + middle + ring fingers extended   -> Adjust zoom (0.6x-2.5x) via thumb-index distance
-  - PAUSE  : All 5 fingers extended (open palm)       -> Lift pen, pause drawing
-  - IDLE   : Any other posture                        -> Pen lifted
+Gesture States (debounced over 3 consecutive frames, rotation-aware vector angles):
+  - DRAW   : Index finger extended only                    -> Draw with active tool / drag size slider
+  - SELECT : Index + middle fingers extended               -> Hover toolbar & color swatches (pen lifted)
+  - CLICK  : Thumb + index pinch (< 35 px normalized)      -> Click/activate hovered toolbar pill or swatch
+  - ZOOM   : Index + middle + ring fingers extended        -> Adjust zoom (0.6x-2.5x) via thumb-index distance
+  - PAUSE  : All 5 fingers extended (open palm)            -> Lift pen, pause drawing
+  - IDLE   : Fist (all fingers down) or other posture      -> Pen lifted
 
-Keyboard Shortcuts:
-  - R : Reset canvas, zoom, and active tool
-  - 3 : Extract drawing contour to points.json and open 3D viewer (http://localhost:8000/viewer.html)
-  - Q : Quit
+Keyboard Shortcuts (always active):
+  - D       : Draw tool          - E     : Eraser tool
+  - S       : Spray tool         - C     : Crayon tool
+  - B       : Cycle color        - +/-   : Increase / decrease brush size (2-40)
+  - Z / X   : Zoom in / out      - P     : Save PNG (opens in-window save card)
+  - 3       : Convert to 3D      - R     : Reset canvas, zoom, and tool
+  - M       : Toggle mouse mode  - H     : Toggle help overlay
+  - Q / ESC : Quit
+
+Mouse Controls (active when Mouse Mode is ON or no hand is detected):
+  - Left click + drag on canvas      : Draw with active tool / color / size
+  - Left click on toolbar pill       : Select tool / toggle size slider / save
+  - Left click on color circle       : Pick drawing color
+  - Left click + drag on size slider : Change brush size
 """
 
 import collections
@@ -35,7 +45,7 @@ try:
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision as mp_vision
 except Exception as exc:
-    print(f"MediaPipe failed to load (Windows Smart App Control?). Run: pip install mediapipe==0.10.21")
+    print("MediaPipe failed to load (Windows Smart App Control?). Run: pip install mediapipe==0.10.21")
     print(f"Details: {exc}")
     sys.exit(1)
 
@@ -45,20 +55,27 @@ except Exception as exc:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "hand_landmarker.task")
 HTTP_PORT = 8000
+WIN_NAME = "Air Canvas"
 FRAME_W, FRAME_H = 640, 480
+WIN_INIT_W, WIN_INIT_H = 1280, 720
+MAX_FPS = 30.0
+MIN_FRAME_DT = 1.0 / MAX_FPS
+
+# Temporal landmark persistence (keeps last hand for up to N missed frames)
+MAX_LANDMARK_PERSIST_FRAMES = 10
 
 # Theme palette (BGR for OpenCV)
 COL_BG_SLATE = (42, 23, 15)        # #0F172A
 COL_GLASS = (39, 24, 17)           # #111827
 COL_BORDER = (81, 55, 55)          # #374151
 COL_ACCENT = (238, 211, 34)        # #22D3EE (cyan/teal)
-COL_ACCENT_DARK = (110, 96, 18)
 COL_PILL_IDLE = (59, 41, 30)       # #1E293B
 COL_PILL_HOVER = (86, 62, 42)
 COL_TEXT_WHITE = (252, 250, 248)   # #F8FAFC
 COL_TEXT_MUTED = (184, 163, 148)   # #94A3B8
 COL_TEXT_DARK = (24, 18, 12)
 COL_SKELETON = (210, 195, 160)
+COL_GREEN = (153, 211, 52)         # #34D399
 
 # 8 modern drawing colors (BGR)
 PALETTE_COLORS = [
@@ -71,6 +88,11 @@ PALETTE_COLORS = [
     (53, 230, 163),   # Lime    #A3E635
     (249, 245, 241),  # White   #F1F5F9
 ]
+
+# Top bar widgets (y=8..42)
+HELP_BADGE_RECT = (12, 8, 124, 38)
+TITLE_RECT = (175, 8, 465, 42)
+MOUSE_BADGE_RECT = (496, 8, 628, 38)
 
 # Toolbar layout: 520x70 floating widget centered below title bar
 TOOLBAR_W, TOOLBAR_H = 520, 70
@@ -92,22 +114,27 @@ PILL_PAD_Y = (TOOLBAR_H - PILL_H) // 2  # 10
 
 # Horizontal size slider popover (shown below toolbar when SIZE is active)
 SLIDER_X1, SLIDER_Y1 = 160, 126
-SLIDER_X2, SLIDER_Y2 = 480, 164
+SLIDER_X2, SLIDER_Y2 = 480, 170   # 44px tall for generous hitbox
 SLIDER_TRACK_X1, SLIDER_TRACK_X2 = SLIDER_X1 + 22, SLIDER_X2 - 74
 SLIDER_TRACK_Y = (SLIDER_Y1 + SLIDER_Y2) // 2
 BRUSH_MIN, BRUSH_MAX = 2, 40
 
 # Bottom-left status HUD pill & bottom-right color swatch pill
-HUD_RECT = (12, 438, 344, 468)
-SWATCH_PANEL_RECT = (356, 438, 628, 468)
+HUD_RECT = (12, 434, 358, 470)
+SWATCH_PANEL_RECT = (368, 434, 628, 470)
 SWATCH_RADIUS = 8
-SWATCH_SPACING = 31
-SWATCH_START_X = SWATCH_PANEL_RECT[0] + 27
+SWATCH_SPACING = 30
+SWATCH_START_X = SWATCH_PANEL_RECT[0] + 25
 SWATCH_CY = (SWATCH_PANEL_RECT[1] + SWATCH_PANEL_RECT[3]) // 2
 
-# Pinch click threshold (px) & debounce frame count
-PINCH_CLICK_PX = 30.0
-PINCH_RELEASE_PX = 38.0
+# In-window Save Card button rects
+SAVE_CARD_RECT = (110, 82, 530, 398)
+SAVE_BTN_3D = (145, 330, 325, 376)      # 180x46 (>=44x44)
+SAVE_BTN_QUIT = (345, 330, 495, 376)    # 150x46 (>=44x44)
+
+# Pinch thresholds (normalized px) & debounce frame count
+PINCH_CLICK_PX = 35.0
+PINCH_RELEASE_PX = 44.0
 GESTURE_DEBOUNCE_FRAMES = 3
 
 # Hand connections (prefer mp.solutions.hands.HAND_CONNECTIONS, fallback static)
@@ -129,7 +156,7 @@ _http_server = None
 # ---------------------------------------------------------------------------
 # Precomputed Visual Assets & Rounded Drawing Helpers
 # ---------------------------------------------------------------------------
-def build_vignette_mask(width=FRAME_W, height=FRAME_H, strength=0.38):
+def build_vignette_mask(width=FRAME_W, height=FRAME_H, strength=0.36):
     """Subtle radial vignette alpha mask (0 at center, strength at corners)."""
     y, x = np.ogrid[:height, :width]
     cx, cy = width / 2.0, height / 2.0
@@ -222,7 +249,7 @@ def draw_tool_icon(img, tool_id, cx, cy, color):
 
 
 # ---------------------------------------------------------------------------
-# UI Layout Hitboxes & Renderers
+# UI Layout Hitboxes & Renderers (min 44x44 effective hitboxes)
 # ---------------------------------------------------------------------------
 def get_pill_rects():
     """Return list of (tool_id, label, (x1, y1, x2, y2)) for toolbar pills."""
@@ -246,28 +273,49 @@ PILL_RECTS = get_pill_rects()
 SWATCH_CENTERS = get_swatch_centers()
 
 
+def _in_rect(x, y, rect):
+    return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
+
+
 def hit_test_pills(x, y):
+    """Generous 60x50+ pill hitbox (adds 4px vertical tolerance)."""
     for tid, _, (x1, y1, x2, y2) in PILL_RECTS:
-        if x1 <= x <= x2 and y1 <= y <= y2:
+        if (x1 - 4) <= x <= (x2 + 4) and (y1 - 6) <= y <= (y2 + 6):
             return tid
     return None
 
 
-def hit_test_swatches(x, y, pad=6):
-    r_hit = SWATCH_RADIUS + pad
-    for idx, col, (cx, cy) in SWATCH_CENTERS:
-        if (x - cx) ** 2 + (y - cy) ** 2 <= r_hit * r_hit:
-            return idx, col
+def hit_test_swatches(x, y):
+    """44px-tall Voronoi swatch row hitbox so every color circle is easy to hit."""
+    px1, py1, px2, py2 = SWATCH_PANEL_RECT
+    if (px1 - 4) <= x <= (px2 + 4) and (py1 - 8) <= y <= (py2 + 8):
+        nearest = min(SWATCH_CENTERS, key=lambda item: abs(x - item[2][0]))
+        return nearest[0], nearest[1]
     return None
 
 
-def draw_title_bar(img):
-    """Top-center sleek title bar."""
-    blend_glass_panel(img, 175, 8, 465, 42, bg_color=COL_GLASS, alpha=0.72, radius=10)
+def draw_top_bar(img, mouse_mode, help_open):
+    """Top bar: [H] Help badge, centered AIR CANVAS title, Mouse Mode badge."""
+    # Help badge (left)
+    hx1, hy1, hx2, hy2 = HELP_BADGE_RECT
+    blend_glass_panel(img, hx1, hy1, hx2, hy2, bg_color=COL_ACCENT if help_open else COL_GLASS, alpha=0.80, radius=8)
+    hcol = COL_TEXT_DARK if help_open else COL_TEXT_WHITE
+    cv2.putText(img, "H: Help", (hx1 + 26, hy2 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.40, hcol, 1, cv2.LINE_AA)
+
+    # Title bar (center)
+    blend_glass_panel(img, *TITLE_RECT, bg_color=COL_GLASS, alpha=0.74, radius=10)
     draw_spaced_text(img, "AIR CANVAS", FRAME_W // 2, 23, cv2.FONT_HERSHEY_SIMPLEX, 0.44, COL_TEXT_WHITE, 1, spacing=3)
     subtitle = "OpenCV + MediaPipe  |  Hand Tracking"
     sw = cv2.getTextSize(subtitle, cv2.FONT_HERSHEY_SIMPLEX, 0.30, 1)[0][0]
     cv2.putText(img, subtitle, ((FRAME_W - sw) // 2, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.30, COL_TEXT_MUTED, 1, cv2.LINE_AA)
+
+    # Mouse mode badge (right)
+    mx1, my1, mx2, my2 = MOUSE_BADGE_RECT
+    blend_glass_panel(img, mx1, my1, mx2, my2, bg_color=COL_GLASS, alpha=0.80, radius=8)
+    dot_col = COL_GREEN if mouse_mode else COL_TEXT_MUTED
+    cv2.circle(img, (mx1 + 14, (my1 + my2) // 2), 4, dot_col, -1, cv2.LINE_AA)
+    label = "Mouse Mode: ON" if mouse_mode else "Mouse Mode: OFF"
+    cv2.putText(img, label, (mx1 + 24, my2 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.34, COL_TEXT_WHITE, 1, cv2.LINE_AA)
 
 
 def draw_toolbar(img, active_tool, hover_tool, show_size_slider):
@@ -289,6 +337,8 @@ def draw_toolbar(img, active_tool, hover_tool, show_size_slider):
 
         if is_active:
             draw_rounded_rect(img, (x1, y1), (x2, y2), COL_ACCENT, radius=PILL_RADIUS, thickness=-1)
+            if is_hover:
+                draw_rounded_rect(img, (x1, y1), (x2, y2), COL_TEXT_WHITE, radius=PILL_RADIUS, thickness=1)
             fg_icon = COL_TEXT_DARK
             fg_text = COL_TEXT_DARK
         elif is_hover:
@@ -310,17 +360,14 @@ def draw_toolbar(img, active_tool, hover_tool, show_size_slider):
 
 def draw_size_slider(img, brush_thickness):
     """Horizontal floating brush-size slider (2-40 px)."""
-    blend_glass_panel(img, SLIDER_X1, SLIDER_Y1, SLIDER_X2, SLIDER_Y2, bg_color=COL_GLASS, alpha=0.86, radius=10)
-    # Track background
+    blend_glass_panel(img, SLIDER_X1, SLIDER_Y1, SLIDER_X2, SLIDER_Y2, bg_color=COL_GLASS, alpha=0.88, radius=10)
     cv2.line(img, (SLIDER_TRACK_X1, SLIDER_TRACK_Y), (SLIDER_TRACK_X2, SLIDER_TRACK_Y), COL_BORDER, 4, cv2.LINE_AA)
     t = (brush_thickness - BRUSH_MIN) / float(BRUSH_MAX - BRUSH_MIN)
     knob_x = int(SLIDER_TRACK_X1 + t * (SLIDER_TRACK_X2 - SLIDER_TRACK_X1))
-    # Filled track & knob
     cv2.line(img, (SLIDER_TRACK_X1, SLIDER_TRACK_Y), (knob_x, SLIDER_TRACK_Y), COL_ACCENT, 4, cv2.LINE_AA)
-    cv2.circle(img, (knob_x, SLIDER_TRACK_Y), 10, COL_ACCENT, -1, cv2.LINE_AA)
-    cv2.circle(img, (knob_x, SLIDER_TRACK_Y), 10, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-    label = f"{brush_thickness}px"
-    cv2.putText(img, label, (SLIDER_TRACK_X2 + 14, SLIDER_TRACK_Y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COL_TEXT_WHITE, 1, cv2.LINE_AA)
+    cv2.circle(img, (knob_x, SLIDER_TRACK_Y), 11, COL_ACCENT, -1, cv2.LINE_AA)
+    cv2.circle(img, (knob_x, SLIDER_TRACK_Y), 11, COL_TEXT_WHITE, 1, cv2.LINE_AA)
+    cv2.putText(img, f"{brush_thickness}px", (SLIDER_TRACK_X2 + 14, SLIDER_TRACK_Y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COL_TEXT_WHITE, 1, cv2.LINE_AA)
 
 
 def draw_color_swatches(img, selected_color, hover_idx):
@@ -335,40 +382,131 @@ def draw_color_swatches(img, selected_color, hover_idx):
             cv2.circle(img, (cx, cy), SWATCH_RADIUS + 3, COL_ACCENT, 1, cv2.LINE_AA)
 
 
-def draw_status_hud(img, active_tool, gesture_state, brush_thickness, draw_color, zoom, fps):
+def draw_status_hud(img, active_tool, brush_thickness, draw_color, zoom, fps, active_mode_label):
     """Compact bottom-left status HUD pill."""
     x1, y1, x2, y2 = HUD_RECT
     blend_glass_panel(img, x1, y1, x2, y2, bg_color=COL_GLASS, alpha=0.82, radius=10)
-    ty = y2 - 10
+    ty = y2 - 13
+    cy = (y1 + y2) // 2
     font = cv2.FONT_HERSHEY_SIMPLEX
-    scale = 0.36
-    cv2.putText(img, f"{active_tool.upper()}", (x1 + 12, ty), font, scale, COL_ACCENT, 1, cv2.LINE_AA)
-    cv2.putText(img, f"{gesture_state}", (x1 + 68, ty), font, scale, COL_TEXT_MUTED, 1, cv2.LINE_AA)
-    cv2.putText(img, f"SZ:{brush_thickness}", (x1 + 128, ty), font, scale, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-    cv2.circle(img, (x1 + 185, (y1 + y2) // 2), 6, draw_color, -1, cv2.LINE_AA)
-    cv2.circle(img, (x1 + 185, (y1 + y2) // 2), 6, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-    cv2.putText(img, f"{zoom:.1f}x", (x1 + 204, ty), font, scale, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-    cv2.putText(img, f"{int(fps):2d} FPS", (x1 + 252, ty), font, scale, COL_TEXT_MUTED, 1, cv2.LINE_AA)
+    scale = 0.35
+    cv2.putText(img, active_tool.upper(), (x1 + 10, ty), font, scale, COL_ACCENT, 1, cv2.LINE_AA)
+    cv2.putText(img, f"SZ:{brush_thickness}", (x1 + 68, ty), font, scale, COL_TEXT_WHITE, 1, cv2.LINE_AA)
+    cv2.circle(img, (x1 + 124, cy), 6, draw_color, -1, cv2.LINE_AA)
+    cv2.circle(img, (x1 + 124, cy), 6, COL_TEXT_WHITE, 1, cv2.LINE_AA)
+    cv2.putText(img, f"{zoom:.1f}x", (x1 + 140, ty), font, scale, COL_TEXT_WHITE, 1, cv2.LINE_AA)
+    cv2.putText(img, f"{int(fps):2d}FPS", (x1 + 182, ty), font, scale, COL_TEXT_MUTED, 1, cv2.LINE_AA)
+    mode_col = COL_ACCENT if active_mode_label == "Finger" else COL_GREEN
+    cv2.putText(img, f"Mode:{active_mode_label}", (x1 + 236, ty), font, scale, mode_col, 1, cv2.LINE_AA)
 
 
-def draw_hand_skeleton(img, lm_px, alpha=0.35):
-    """Draw translucent hand skeleton (21 landmarks + HAND_CONNECTIONS)."""
+def draw_help_overlay(img):
+    """Translucent help overlay card listing keyboard shortcuts and gestures."""
+    card = (80, 128, 560, 416)
+    blend_glass_panel(img, *card, bg_color=COL_GLASS, alpha=0.92, radius=14, border_color=COL_ACCENT)
+    draw_spaced_text(img, "CONTROLS & GESTURES", FRAME_W // 2, 158, cv2.FONT_HERSHEY_SIMPLEX, 0.54, COL_ACCENT, 1, spacing=2)
+    cv2.line(img, (card[0] + 24, 170), (card[2] - 24, 170), COL_BORDER, 1, cv2.LINE_AA)
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    left_lines = [
+        ("KEYBOARD SHORTCUTS", COL_TEXT_WHITE),
+        ("D / E / S / C : Draw / Erase / Spray / Crayon", COL_TEXT_MUTED),
+        ("B             : Cycle drawing color", COL_TEXT_MUTED),
+        ("+ / -         : Brush size up / down (2-40)", COL_TEXT_MUTED),
+        ("Z / X         : Zoom in / out", COL_TEXT_MUTED),
+        ("P             : Save PNG (in-window card)", COL_TEXT_MUTED),
+        ("3             : Export & open 3D viewer", COL_TEXT_MUTED),
+        ("M             : Toggle Mouse Mode", COL_TEXT_MUTED),
+        ("R             : Reset canvas & zoom", COL_TEXT_MUTED),
+        ("H             : Toggle this help overlay", COL_TEXT_MUTED),
+        ("Q / ESC       : Quit", COL_TEXT_MUTED),
+    ]
+    y = 194
+    for text, col in left_lines:
+        cv2.putText(img, text, (card[0] + 22, y), font, 0.34, col, 1, cv2.LINE_AA)
+        y += 19
+
+    right_x = card[0] + 278
+    right_lines = [
+        ("FINGER GESTURES", COL_TEXT_WHITE),
+        ("Index only     : Draw", COL_TEXT_MUTED),
+        ("Index + Middle : Select / Hover", COL_TEXT_MUTED),
+        ("Thumb+Idx pinch: Click UI", COL_TEXT_MUTED),
+        ("3 fingers up   : Pinch to Zoom", COL_TEXT_MUTED),
+        ("Open palm (5)  : Pause drawing", COL_TEXT_MUTED),
+        ("Fist           : Idle", COL_TEXT_MUTED),
+        ("", COL_TEXT_MUTED),
+        ("MOUSE MODE", COL_TEXT_WHITE),
+        ("Drag canvas    : Draw", COL_TEXT_MUTED),
+        ("Click pills    : Switch tools", COL_TEXT_MUTED),
+    ]
+    y = 194
+    for text, col in right_lines:
+        if text:
+            cv2.putText(img, text, (right_x, y), font, 0.34, col, 1, cv2.LINE_AA)
+        y += 19
+
+
+def draw_save_card_overlay(img, filename, preview_img):
+    """In-window rounded dark save card (never creates/destroys a second window)."""
+    blend_glass_panel(img, *SAVE_CARD_RECT, bg_color=COL_GLASS, alpha=0.95, radius=16, border_color=COL_BORDER)
+    cv2.line(img, (SAVE_CARD_RECT[0] + 30, SAVE_CARD_RECT[1] + 2), (SAVE_CARD_RECT[2] - 30, SAVE_CARD_RECT[1] + 2), COL_ACCENT, 2, cv2.LINE_AA)
+    draw_spaced_text(img, "IMAGE SAVED", FRAME_W // 2, 118, cv2.FONT_HERSHEY_SIMPLEX, 0.68, COL_ACCENT, 2, spacing=3)
+
+    short_name = os.path.basename(filename)
+    nw = cv2.getTextSize(short_name, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)[0][0]
+    cv2.putText(img, short_name, ((FRAME_W - nw) // 2, 142), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COL_TEXT_MUTED, 1, cv2.LINE_AA)
+
+    thumb = cv2.resize(preview_img, (240, 150), interpolation=cv2.INTER_AREA)
+    tx1, ty1 = (FRAME_W - 240) // 2, 158
+    img[ty1:ty1 + 150, tx1:tx1 + 240] = thumb
+    draw_rounded_rect(img, (tx1, ty1), (tx1 + 240, ty1 + 150), COL_BORDER, radius=6, thickness=1)
+
+    draw_rounded_rect(img, SAVE_BTN_3D[:2], SAVE_BTN_3D[2:], COL_ACCENT, radius=10, thickness=-1)
+    l3 = "Convert to 3D (3)"
+    s3 = cv2.getTextSize(l3, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)[0]
+    cv2.putText(img, l3, ((SAVE_BTN_3D[0] + SAVE_BTN_3D[2] - s3[0]) // 2, (SAVE_BTN_3D[1] + SAVE_BTN_3D[3] + s3[1]) // 2),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, COL_TEXT_DARK, 1, cv2.LINE_AA)
+
+    draw_rounded_rect(img, SAVE_BTN_QUIT[:2], SAVE_BTN_QUIT[2:], COL_PILL_IDLE, radius=10, thickness=-1)
+    draw_rounded_rect(img, SAVE_BTN_QUIT[:2], SAVE_BTN_QUIT[2:], COL_BORDER, radius=10, thickness=1)
+    lq = "Quit (Q)"
+    sq = cv2.getTextSize(lq, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)[0]
+    cv2.putText(img, lq, ((SAVE_BTN_QUIT[0] + SAVE_BTN_QUIT[2] - sq[0]) // 2, (SAVE_BTN_QUIT[1] + SAVE_BTN_QUIT[3] + sq[1]) // 2),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, COL_TEXT_WHITE, 1, cv2.LINE_AA)
+
+    hint = "Press C to continue drawing"
+    hw = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.33, 1)[0][0]
+    cv2.putText(img, hint, ((FRAME_W - hw) // 2, 391), cv2.FONT_HERSHEY_SIMPLEX, 0.33, COL_TEXT_MUTED, 1, cv2.LINE_AA)
+
+
+def draw_hand_skeleton(img, lm_px, is_pinching=False, alpha=0.35):
+    """Draw translucent 21-landmark skeleton + highlighted thumb-index pinch zone."""
     overlay = img.copy()
     for a, b in HAND_CONNECTIONS:
         if a < len(lm_px) and b < len(lm_px):
             cv2.line(overlay, lm_px[a], lm_px[b], COL_SKELETON, 1, cv2.LINE_AA)
     for idx, pt in enumerate(lm_px):
         r = 3 if idx in (4, 8, 12, 16, 20) else 2
-        col = COL_ACCENT if idx == 8 else COL_TEXT_WHITE
+        col = COL_ACCENT if idx in (4, 8) else COL_TEXT_WHITE
         cv2.circle(overlay, pt, r, col, -1, cv2.LINE_AA)
     cv2.addWeighted(overlay, alpha, img, 1.0 - alpha, 0, img)
+
+    # Pinch zone highlight between thumb tip (4) and index tip (8)
+    thumb_pt, index_pt = lm_px[4], lm_px[8]
+    line_col = COL_ACCENT if is_pinching else COL_TEXT_MUTED
+    cv2.line(img, thumb_pt, index_pt, line_col, 2 if is_pinching else 1, cv2.LINE_AA)
+    cv2.circle(img, thumb_pt, 5, COL_ACCENT if is_pinching else COL_TEXT_WHITE, -1, cv2.LINE_AA)
+    if is_pinching:
+        mid = ((thumb_pt[0] + index_pt[0]) // 2, (thumb_pt[1] + index_pt[1]) // 2)
+        cv2.circle(img, mid, 12, COL_ACCENT, 2, cv2.LINE_AA)
 
 
 # ---------------------------------------------------------------------------
 # Smoothing (One-Euro Filter + 5-Point Weighted History)
 # ---------------------------------------------------------------------------
 class OneEuro1D:
-    def __init__(self, min_cutoff=1.2, beta=0.025, d_cutoff=1.0):
+    def __init__(self, min_cutoff=1.2, beta=0.03, d_cutoff=1.0):
         self.min_cutoff = min_cutoff
         self.beta = beta
         self.d_cutoff = d_cutoff
@@ -389,7 +527,8 @@ class OneEuro1D:
         dt = max(t - self.t_prev, 1e-4)
         self.t_prev = t
         dx = (x - self.x_prev) / dt
-        edx = self._alpha(self.d_cutoff, dt) * dx + (1.0 - self._alpha(self.d_cutoff, dt)) * self.dx_prev
+        a_d = self._alpha(self.d_cutoff, dt)
+        edx = a_d * dx + (1.0 - a_d) * self.dx_prev
         self.dx_prev = edx
         cutoff = self.min_cutoff + self.beta * abs(edx)
         a = self._alpha(cutoff, dt)
@@ -418,7 +557,6 @@ class CursorSmoother:
         ex = self.fx.filter(float(raw_x), t)
         ey = self.fy.filter(float(raw_y), t)
         self.history.append((ex, ey))
-        # Weighted average across recent samples (newer points weigh more)
         weights = list(range(1, len(self.history) + 1))
         w_sum = sum(weights)
         wx = sum(p[0] * w for p, w in zip(self.history, weights)) / w_sum
@@ -427,14 +565,12 @@ class CursorSmoother:
             self.last_x, self.last_y = wx, wy
             self.initialized = True
         else:
-            # Blend One-Euro output with weighted history for jitter-free curves
             tx = 0.55 * ex + 0.45 * wx
             ty = 0.55 * ey + 0.45 * wy
-            # Snap faster on big intentional moves, smooth gently on small ones
             dist = math.hypot(tx - self.last_x, ty - self.last_y)
             alpha = min(0.85, self.ema_alpha + dist * 0.015)
-            self.last_x = self.last_x + alpha * (tx - self.last_x)
-            self.last_y = self.last_y + alpha * (ty - self.last_y)
+            self.last_x += alpha * (tx - self.last_x)
+            self.last_y += alpha * (ty - self.last_y)
         return int(round(self.last_x)), int(round(self.last_y))
 
     def reset(self):
@@ -445,66 +581,64 @@ class CursorSmoother:
 
 
 # ---------------------------------------------------------------------------
-# Rotation-Invariant Vector-Angle Gesture Detection
+# Multi-Finger Vector Gesture Detection (MCP->PIP vs PIP->TIP angle < 45 deg)
 # ---------------------------------------------------------------------------
-def _vec_angle_deg(a, b, c):
-    """Return angle ABC (in degrees, 0-180) using wrist-relative coordinates."""
-    v1x, v1y = a[0] - b[0], a[1] - b[1]
-    v2x, v2y = c[0] - b[0], c[1] - b[1]
-    n1 = math.hypot(v1x, v1y)
-    n2 = math.hypot(v2x, v2y)
-    if n1 < 1e-6 or n2 < 1e-6:
-        return 0.0
-    cos_t = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))
-    return math.degrees(math.acos(cos_t))
-
-
 def _dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
+def _segment_angle_deg(p1, p2, p3):
+    """Angle (degrees) between directed vectors (p1->p2) and (p2->p3). Straight = 0."""
+    v1x, v1y = p2[0] - p1[0], p2[1] - p1[1]
+    v2x, v2y = p3[0] - p2[0], p3[1] - p2[1]
+    n1 = math.hypot(v1x, v1y)
+    n2 = math.hypot(v2x, v2y)
+    if n1 < 1e-6 or n2 < 1e-6:
+        return 180.0
+    cos_t = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))
+    return math.degrees(math.acos(cos_t))
+
+
 def detect_fingers(lm_px):
     """
-    Detect [thumb, index, middle, ring, pinky] extension state using
-    wrist-relative vector angles (MCP-PIP-TIP) rather than raw Y comparisons.
+    Detect (thumb, index, middle, ring, pinky) extension using vector angle
+    between MCP->PIP and PIP->TIP (< 45 deg) and tip-above-pip check.
     """
-    wx, wy = lm_px[0]
-    rel = [(p[0] - wx, p[1] - wy) for p in lm_px]
-    origin = (0, 0)
+    def finger_up(mcp_i, pip_i, tip_i):
+        ang = _segment_angle_deg(lm_px[mcp_i], lm_px[pip_i], lm_px[tip_i])
+        return ang < 45.0 and lm_px[tip_i][1] < lm_px[pip_i][1]
 
-    def finger_up(mcp_i, pip_i, dip_i, tip_i):
-        pip_angle = _vec_angle_deg(rel[mcp_i], rel[pip_i], rel[tip_i])
-        dip_angle = _vec_angle_deg(rel[pip_i], rel[dip_i], rel[tip_i])
-        tip_far = _dist(origin, rel[tip_i]) > _dist(origin, rel[pip_i]) * 1.08
-        return pip_angle > 145.0 and dip_angle > 140.0 and tip_far
+    # Thumb: vector angle between MCP(2)->IP(3) and IP(3)->TIP(4) + away from pinky MCP(17)
+    thumb_ang = _segment_angle_deg(lm_px[2], lm_px[3], lm_px[4])
+    thumb_away = _dist(lm_px[17], lm_px[4]) > _dist(lm_px[17], lm_px[2]) * 1.15
+    thumb_up = thumb_ang < 45.0 and thumb_away
 
-    # Thumb: extended if IP/MCP joints straight and tip is further from pinky MCP
-    thumb_angle = _vec_angle_deg(rel[2], rel[3], rel[4])
-    thumb_far = _dist(rel[17], rel[4]) > _dist(rel[17], rel[2]) * 1.15
-    thumb_up = thumb_angle > 145.0 and thumb_far
-
-    index_up = finger_up(5, 6, 7, 8)
-    middle_up = finger_up(9, 10, 11, 12)
-    ring_up = finger_up(13, 14, 15, 16)
-    pinky_up = finger_up(17, 18, 19, 20)
+    index_up = finger_up(5, 6, 8)
+    middle_up = finger_up(9, 10, 12)
+    ring_up = finger_up(13, 14, 16)
+    pinky_up = finger_up(17, 18, 20)
     return thumb_up, index_up, middle_up, ring_up, pinky_up
 
 
 def classify_gesture(lm_px):
-    """Classify raw gesture state and pinch distance from 21 pixel landmarks."""
+    """Return (raw_state, normalized_pinch_dist_px) from 21 pixel landmarks."""
     thumb_up, index_up, middle_up, ring_up, pinky_up = detect_fingers(lm_px)
-    pinch_dist = _dist(lm_px[4], lm_px[8])
+    palm_scale = max(40.0, _dist(lm_px[5], lm_px[17]))
+    pinch_dist = _dist(lm_px[4], lm_px[8]) * (80.0 / palm_scale)
 
-    # Open palm: all 5 fingers extended -> PAUSE
+    # Open palm (all 5 fingers up) -> PAUSE
     if thumb_up and index_up and middle_up and ring_up and pinky_up:
         return "PAUSE", pinch_dist
+    # Fist (all fingers down) -> IDLE
+    if not (thumb_up or index_up or middle_up or ring_up or pinky_up):
+        return "IDLE", pinch_dist
     # Index + middle + ring up -> ZOOM
     if index_up and middle_up and ring_up and not pinky_up:
         return "ZOOM", pinch_dist
-    # Index + middle up -> SELECT (hover; pinch triggers CLICK)
+    # Index + middle up -> SELECT (hover toolbar; pinch to click)
     if index_up and middle_up and not ring_up and not pinky_up:
         return "SELECT", pinch_dist
-    # Allow pinching cleanly while middle is up even if index bends slightly
+    # Keep SELECT active during pinch even if index bends slightly
     if middle_up and not ring_up and not pinky_up and pinch_dist < PINCH_CLICK_PX:
         return "SELECT", pinch_dist
     # Index up only -> DRAW
@@ -538,7 +672,7 @@ class GestureDebouncer:
 
 
 # ---------------------------------------------------------------------------
-# Zoom, Save Card & 3D Export Pipeline (unchanged viewer.html / points.json)
+# Zoom, Save & 3D Export Pipeline (viewer.html / points.json unchanged)
 # ---------------------------------------------------------------------------
 def get_zoom_view(layer, zoom_value):
     h, w = layer.shape[:2]
@@ -597,77 +731,17 @@ def open_3d_viewer():
     webbrowser.open(f"http://localhost:{HTTP_PORT}/viewer.html")
 
 
-def show_save_popup(filename, preview_img):
-    """Modern dark rounded card modal with [Convert to 3D] and [Quit] pills."""
-    popup = np.full((FRAME_H, FRAME_W, 3), COL_BG_SLATE, np.uint8)
-    vignette = build_vignette_mask(FRAME_W, FRAME_H, strength=0.45)
-    bg_arr = np.full_like(popup, COL_BG_SLATE, dtype=np.float32)
-    popup = (popup.astype(np.float32) * (1.0 - vignette) + bg_arr * vignette).astype(np.uint8)
-
-    card = (110, 72, 530, 408)
-    btn_3d = (145, 336, 325, 380)
-    btn_quit = (345, 336, 495, 380)
-    clicked = {"action": None}
-
-    def on_mouse(event, mx, my, _flags, _param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            if btn_3d[0] <= mx <= btn_3d[2] and btn_3d[1] <= my <= btn_3d[3]:
-                clicked["action"] = "convert_3d"
-            elif btn_quit[0] <= mx <= btn_quit[2] and btn_quit[1] <= my <= btn_quit[3]:
-                clicked["action"] = "quit"
-
-    win_name = "Saved"
-    cv2.namedWindow(win_name)
-    cv2.setMouseCallback(win_name, on_mouse)
-
-    thumb = cv2.resize(preview_img, (240, 150), interpolation=cv2.INTER_AREA)
-
-    while True:
-        frame = popup.copy()
-        blend_glass_panel(frame, *card, bg_color=COL_GLASS, alpha=0.95, radius=16, border_color=COL_BORDER)
-
-        # Header accent bar
-        cv2.line(frame, (card[0] + 30, card[1] + 2), (card[2] - 30, card[1] + 2), COL_ACCENT, 2, cv2.LINE_AA)
-        draw_spaced_text(frame, "IMAGE SAVED", FRAME_W // 2, 114, cv2.FONT_HERSHEY_SIMPLEX, 0.72, COL_ACCENT, 2, spacing=3)
-
-        short_name = os.path.basename(filename)
-        nw = cv2.getTextSize(short_name, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)[0][0]
-        cv2.putText(frame, short_name, ((FRAME_W - nw) // 2, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.45, COL_TEXT_MUTED, 1, cv2.LINE_AA)
-
-        # Thumbnail preview
-        tx1, ty1 = (FRAME_W - 240) // 2, 158
-        frame[ty1:ty1 + 150, tx1:tx1 + 240] = thumb
-        draw_rounded_rect(frame, (tx1, ty1), (tx1 + 240, ty1 + 150), COL_BORDER, radius=6, thickness=1)
-
-        # Pill buttons: [Convert to 3D] [Quit]
-        draw_rounded_rect(frame, (btn_3d[0], btn_3d[1]), (btn_3d[2], btn_3d[3]), COL_ACCENT, radius=10, thickness=-1)
-        l3 = "Convert to 3D (3)"
-        s3 = cv2.getTextSize(l3, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)[0]
-        cv2.putText(frame, l3, ((btn_3d[0] + btn_3d[2] - s3[0]) // 2, (btn_3d[1] + btn_3d[3] + s3[1]) // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.46, COL_TEXT_DARK, 1, cv2.LINE_AA)
-
-        draw_rounded_rect(frame, (btn_quit[0], btn_quit[1]), (btn_quit[2], btn_quit[3]), COL_PILL_IDLE, radius=10, thickness=-1)
-        draw_rounded_rect(frame, (btn_quit[0], btn_quit[1]), (btn_quit[2], btn_quit[3]), COL_BORDER, radius=10, thickness=1)
-        lq = "Quit (Q)"
-        sq = cv2.getTextSize(lq, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)[0]
-        cv2.putText(frame, lq, ((btn_quit[0] + btn_quit[2] - sq[0]) // 2, (btn_quit[1] + btn_quit[3] + sq[1]) // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.46, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-
-        hint = "Press Esc or C to keep drawing"
-        hw = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.34, 1)[0][0]
-        cv2.putText(frame, hint, ((FRAME_W - hw) // 2, 397), cv2.FONT_HERSHEY_SIMPLEX, 0.34, COL_TEXT_MUTED, 1, cv2.LINE_AA)
-
-        cv2.imshow(win_name, frame)
-        key = cv2.waitKey(16) & 0xFF
-        if clicked["action"] == "convert_3d" or key == ord("3"):
-            cv2.destroyWindow(win_name)
-            return "convert_3d"
-        if clicked["action"] == "quit" or key == ord("q"):
-            cv2.destroyWindow(win_name)
-            return "quit"
-        if key in (27, ord("c")):
-            cv2.destroyWindow(win_name)
-            return "continue"
+def is_window_minimized(win_name):
+    """Best-effort check for minimized/collapsed OpenCV HighGUI windows on Windows."""
+    try:
+        rect = cv2.getWindowImageRect(win_name)
+        if rect[2] <= 0 or rect[3] <= 0:
+            return True
+        if rect[0] <= -30000 or rect[1] <= -30000:
+            return True
+    except Exception:
+        return False
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -703,6 +777,39 @@ def main():
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
 
+    # Create fixed resizable window ONCE at startup (prevents freeze on resize/minimize)
+    cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WIN_NAME, WIN_INIT_W, WIN_INIT_H)
+
+    # Mouse state populated by OpenCV callback and consumed on main loop thread
+    mouse = {
+        "x": FRAME_W // 2,
+        "y": FRAME_H // 2,
+        "down": False,
+        "clicked": False,
+        "click_x": 0,
+        "click_y": 0,
+        "dragging_slider": False,
+        "moved": False,
+    }
+
+    def mouse_callback(event, mx, my, _flags, _param):
+        mx = max(0, min(FRAME_W - 1, mx))
+        my = max(0, min(FRAME_H - 1, my))
+        mouse["x"] = mx
+        mouse["y"] = my
+        mouse["moved"] = True
+        if event == cv2.EVENT_LBUTTONDOWN:
+            mouse["down"] = True
+            mouse["clicked"] = True
+            mouse["click_x"] = mx
+            mouse["click_y"] = my
+        elif event == cv2.EVENT_LBUTTONUP:
+            mouse["down"] = False
+            mouse["dragging_slider"] = False
+
+    cv2.setMouseCallback(WIN_NAME, mouse_callback)
+
     drawing_layer = np.zeros((FRAME_H, FRAME_W, 3), np.uint8)
     vignette_mask = build_vignette_mask(FRAME_W, FRAME_H, strength=0.36)
     vignette_bg = np.full((FRAME_H, FRAME_W, 3), COL_BG_SLATE, dtype=np.float32)
@@ -711,22 +818,34 @@ def main():
     debouncer = GestureDebouncer(required_frames=GESTURE_DEBOUNCE_FRAMES)
 
     tool = "draw"
-    draw_color = PALETTE_COLORS[0]  # Cyan accent default
+    color_idx = 0
+    draw_color = PALETTE_COLORS[color_idx]
     brush_thickness = 8
     eraser_thickness = 34
     xp, yp = 0, 0
+    mxp, myp = 0, 0
     save_count = 0
     zoom = 1.0
     zoom_min, zoom_max = 0.6, 2.5
     prev_zoom_dist = 0.0
     show_size_slider = False
+    show_help = False
+    mouse_mode = True
     pinch_latched = False
     last_ts_ms = 0
-    failed_reads = 0
+
+    # Temporal landmark persistence
+    last_lm_px = None
+    missing_frames = 0
+
+    # In-window Save Card state
+    save_modal = {"active": False, "filename": "", "preview": None}
 
     prev_tick = cv2.getTickCount()
     tick_freq = cv2.getTickFrequency()
     fps = 0.0
+    first_frame_shown = False
+    last_frame = np.full((FRAME_H, FRAME_W, 3), COL_BG_SLATE, np.uint8)
     running = True
 
     def composite_drawing(base, layer):
@@ -734,36 +853,102 @@ def main():
         mask = np.any(layer > 0, axis=2)
         base[mask] = layer[mask]
 
+    def apply_stroke(target_x, target_y, prev_x, prev_y):
+        """Draw with current tool onto drawing_layer; returns updated (prev_x, prev_y)."""
+        if tool == "draw":
+            if prev_x == 0 and prev_y == 0:
+                prev_x, prev_y = target_x, target_y
+            steps = max(1, int(math.hypot(target_x - prev_x, target_y - prev_y) / 3))
+            radius = max(1, brush_thickness // 2)
+            for i in range(steps + 1):
+                xi = int(prev_x + (target_x - prev_x) * i / steps)
+                yi = int(prev_y + (target_y - prev_y) * i / steps)
+                cv2.circle(drawing_layer, (xi, yi), radius, draw_color, -1, cv2.LINE_AA)
+            return target_x, target_y
+        elif tool == "eraser":
+            if prev_x == 0 and prev_y == 0:
+                prev_x, prev_y = target_x, target_y
+            cv2.line(drawing_layer, (prev_x, prev_y), (target_x, target_y), (0, 0, 0), eraser_thickness)
+            return target_x, target_y
+        elif tool == "spray":
+            for _ in range(28):
+                ox = random.randint(-brush_thickness, brush_thickness)
+                oy = random.randint(-brush_thickness, brush_thickness)
+                if ox * ox + oy * oy <= brush_thickness * brush_thickness:
+                    sx, sy = target_x + ox, target_y + oy
+                    if 0 <= sx < FRAME_W and 0 <= sy < FRAME_H:
+                        cv2.circle(drawing_layer, (sx, sy), 1, draw_color, -1)
+            return 0, 0
+        elif tool == "crayon":
+            if prev_x == 0 and prev_y == 0:
+                prev_x, prev_y = target_x, target_y
+            stroke_w = max(1, brush_thickness // 3)
+            for _ in range(5):
+                jx1 = prev_x + random.randint(-3, 3)
+                jy1 = prev_y + random.randint(-3, 3)
+                jx2 = target_x + random.randint(-3, 3)
+                jy2 = target_y + random.randint(-3, 3)
+                cv2.line(drawing_layer, (jx1, jy1), (jx2, jy2), draw_color, stroke_w, cv2.LINE_AA)
+            return target_x, target_y
+        return 0, 0
+
     def trigger_save():
-        nonlocal save_count, running, tool, show_size_slider
+        nonlocal save_count, show_size_slider, show_help
         filename = os.path.join(BASE_DIR, f"aircanvas_{save_count}.png")
         save_img = np.full((FRAME_H, FRAME_W, 3), COL_BG_SLATE, np.uint8)
         composite_drawing(save_img, drawing_layer)
         cv2.imwrite(filename, save_img)
         print(f"Saved: {filename}")
         save_count += 1
-        result = show_save_popup(filename, save_img)
-        if result == "convert_3d":
-            contour_points = extract_contour_points(drawing_layer)
-            if contour_points is not None and export_points_to_json(contour_points):
-                open_3d_viewer()
-        elif result == "quit":
-            running = False
-        if tool == "save":
-            tool = "draw"
         show_size_slider = False
+        show_help = False
+        save_modal["active"] = True
+        save_modal["filename"] = filename
+        save_modal["preview"] = save_img
+
+    def set_slider_from_x(x_val):
+        nonlocal brush_thickness
+        brush_thickness = int(
+            np.clip(
+                np.interp(x_val, [SLIDER_TRACK_X1, SLIDER_TRACK_X2], [BRUSH_MIN, BRUSH_MAX]),
+                BRUSH_MIN,
+                BRUSH_MAX,
+            )
+        )
+
+    def handle_toolbar_action(action_id):
+        nonlocal tool, show_size_slider
+        if action_id == "save":
+            trigger_save()
+        elif action_id == "size":
+            show_size_slider = not show_size_slider
+        elif action_id == "color":
+            show_size_slider = False
+        else:
+            tool = action_id
+            show_size_slider = False
 
     try:
         while running:
+            iter_start = time.perf_counter()
             try:
-                success, frame = cap.read()
-                if not success:
-                    failed_reads += 1
-                    if failed_reads >= 15:
-                        print("Error: Lost webcam stream. Exiting.")
+                # Check if user closed the window
+                if first_frame_shown:
+                    if cv2.getWindowProperty(WIN_NAME, cv2.WND_PROP_VISIBLE) < 1:
                         break
-                    continue
-                failed_reads = 0
+                    # Skip heavy work while minimized, keep Windows event loop alive
+                    if is_window_minimized(WIN_NAME):
+                        key = cv2.waitKey(1) & 0xFF
+                        if key in (ord("q"), ord("Q"), 27):
+                            break
+                        time.sleep(MIN_FRAME_DT)
+                        continue
+
+                success, frame = cap.read()
+                if success and frame is not None:
+                    last_frame = cv2.resize(cv2.flip(frame, 1), (FRAME_W, FRAME_H))
+                # Do not break on failed read; keep pumping waitKey(1)
+                img = last_frame.copy()
 
                 # FPS via cv2.getTickCount
                 cur_tick = cv2.getTickCount()
@@ -773,199 +958,260 @@ def main():
                     inst_fps = 1.0 / dt
                     fps = inst_fps if fps == 0.0 else (0.85 * fps + 0.15 * inst_fps)
 
-                # Consistent mirror flip, 640x480, BGR -> RGB
-                img = cv2.flip(frame, 1)
-                img = cv2.resize(img, (FRAME_W, FRAME_H))
-                img_display = img.copy()
-
-                img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
-
-                ts_ms = int(time.time() * 1000)
-                if ts_ms <= last_ts_ms:
-                    ts_ms = last_ts_ms + 1
-                last_ts_ms = ts_ms
-
-                detection_result = hands.detect_for_video(mp_image, ts_ms)
-
-                lm_px = []
-                if detection_result.hand_landmarks:
-                    hand_landmarks = detection_result.hand_landmarks[0]
-                    for lm in hand_landmarks:
-                        cx = int(round(lm.x * FRAME_W))
-                        cy = int(round(lm.y * FRAME_H))
-                        lm_px.append((cx, cy))
+                # Run MediaPipe VIDEO detection only on new valid frames and not in save modal
+                lm_px = None
+                hand_detected_fresh = False
+                if success and not save_modal["active"]:
+                    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+                    ts_ms = int(time.time() * 1000)
+                    if ts_ms <= last_ts_ms:
+                        ts_ms = last_ts_ms + 1
+                    last_ts_ms = ts_ms
+                    detection_result = hands.detect_for_video(mp_image, ts_ms)
+                    if detection_result.hand_landmarks:
+                        hand_landmarks = detection_result.hand_landmarks[0]
+                        lm_px = [(int(round(lm.x * FRAME_W)), int(round(lm.y * FRAME_H))) for lm in hand_landmarks]
+                        last_lm_px = lm_px
+                        missing_frames = 0
+                        hand_detected_fresh = True
+                    else:
+                        missing_frames += 1
+                        if last_lm_px is not None and missing_frames <= MAX_LANDMARK_PERSIST_FRAMES:
+                            lm_px = last_lm_px
+                        else:
+                            last_lm_px = None
+                            smoother.reset()
+                            debouncer.update("IDLE")
+                elif last_lm_px is not None and missing_frames <= MAX_LANDMARK_PERSIST_FRAMES and not save_modal["active"]:
+                    lm_px = last_lm_px
 
                 zoomed_layer, crop_x, crop_y, crop_w, crop_h = get_zoom_view(drawing_layer, zoom)
 
                 # Subtle dark slate vignette around edges (center face stays natural)
                 img_display = (
-                    img_display.astype(np.float32) * (1.0 - vignette_mask) + vignette_bg * vignette_mask
+                    img.astype(np.float32) * (1.0 - vignette_mask) + vignette_bg * vignette_mask
                 ).astype(np.uint8)
-
-                # Composite drawing cleanly onto camera feed (no color tint)
                 composite_drawing(img_display, zoomed_layer)
 
                 hover_tool = None
                 hover_swatch_idx = None
-                gesture_state = "IDLE"
                 cursor_pt = None
                 is_pinch_active = False
+                active_mode_label = "Mouse" if (mouse_mode or not hand_detected_fresh) else "Finger"
 
-                if lm_px:
-                    draw_hand_skeleton(img_display, lm_px, alpha=0.35)
+                # Consume single-click edge from mouse callback
+                m_clicked = mouse["clicked"]
+                mouse["clicked"] = False
+                mx, my = mouse["x"], mouse["y"]
+                mcx, mcy = mouse["click_x"], mouse["click_y"]
 
-                    raw_state, pinch_dist = classify_gesture(lm_px)
-                    gesture_state = debouncer.update(raw_state)
+                if save_modal["active"]:
+                    if m_clicked:
+                        if _in_rect(mcx, mcy, SAVE_BTN_3D):
+                            save_modal["active"] = False
+                            contour_points = extract_contour_points(drawing_layer)
+                            if contour_points is not None and export_points_to_json(contour_points):
+                                open_3d_viewer()
+                        elif _in_rect(mcx, mcy, SAVE_BTN_QUIT):
+                            running = False
+                else:
+                    # Mouse hover & click handling (never blocked by missing hand)
+                    m_hover_pill = hit_test_pills(mx, my)
+                    m_hover_swatch = hit_test_swatches(mx, my)
+                    if m_hover_pill is not None:
+                        hover_tool = m_hover_pill
+                    if m_hover_swatch is not None:
+                        hover_swatch_idx = m_hover_swatch[0]
 
-                    # Release pinch latch with hysteresis
-                    if pinch_dist > PINCH_RELEASE_PX:
-                        pinch_latched = False
-
-                    x1, y1 = smoother.update(lm_px[8][0], lm_px[8][1], time.monotonic())
-                    cursor_pt = (x1, y1)
-                    canvas_x = int(crop_x + (x1 / FRAME_W) * crop_w)
-                    canvas_y = int(crop_y + (y1 / FRAME_H) * crop_h)
-
-                    hover_tool = hit_test_pills(x1, y1)
-                    swatch_hit = hit_test_swatches(x1, y1, pad=6)
-                    if swatch_hit is not None:
-                        hover_swatch_idx = swatch_hit[0]
-
-                    in_slider = (
+                    m_in_slider = (
                         show_size_slider
-                        and (SLIDER_X1 <= x1 <= SLIDER_X2)
-                        and (SLIDER_Y1 - 6 <= y1 <= SLIDER_Y2 + 6)
+                        and SLIDER_X1 <= mx <= SLIDER_X2
+                        and SLIDER_Y1 <= my <= SLIDER_Y2
+                    )
+                    m_over_ui = (
+                        (TOOLBAR_X <= mx <= TOOLBAR_X + TOOLBAR_W and TOOLBAR_Y <= my <= TOOLBAR_Y + TOOLBAR_H)
+                        or (my >= HUD_RECT[1] - 4)
+                        or (my <= 44)
+                        or m_in_slider
+                        or (show_help and 80 <= mx <= 560 and 128 <= my <= 416)
                     )
 
-                    if gesture_state == "ZOOM":
-                        xp, yp = 0, 0
-                        if prev_zoom_dist > 0:
-                            delta = pinch_dist - prev_zoom_dist
-                            if abs(delta) > 3.5:
-                                zoom = max(zoom_min, min(zoom_max, zoom + delta * 0.003))
-                        prev_zoom_dist = pinch_dist
-                    else:
-                        prev_zoom_dist = 0.0
+                    if m_clicked:
+                        if _in_rect(mcx, mcy, HELP_BADGE_RECT):
+                            show_help = not show_help
+                        elif _in_rect(mcx, mcy, MOUSE_BADGE_RECT):
+                            mouse_mode = not mouse_mode
+                        elif m_hover_pill is not None:
+                            handle_toolbar_action(m_hover_pill)
+                        elif m_hover_swatch is not None:
+                            color_idx = m_hover_swatch[0]
+                            draw_color = m_hover_swatch[1]
+                            if tool == "eraser":
+                                tool = "draw"
+                        elif m_in_slider:
+                            mouse["dragging_slider"] = True
+                            set_slider_from_x(mx)
 
-                    if gesture_state == "SELECT":
-                        xp, yp = 0, 0
-                        if pinch_dist < PINCH_CLICK_PX:
-                            is_pinch_active = True
-                            if not pinch_latched:
+                    if mouse["down"] and mouse["dragging_slider"] and show_size_slider:
+                        set_slider_from_x(mx)
+                        mxp, myp = 0, 0
+                    elif (mouse_mode or not hand_detected_fresh) and mouse["down"] and not m_over_ui:
+                        canvas_mx = int(crop_x + (mx / FRAME_W) * crop_w)
+                        canvas_my = int(crop_y + (my / FRAME_H) * crop_h)
+                        mxp, myp = apply_stroke(canvas_mx, canvas_my, mxp, myp)
+                        active_mode_label = "Mouse"
+                    else:
+                        mxp, myp = 0, 0
+
+                    # Hand tracking handling (works in parallel with mouse)
+                    if lm_px is not None:
+                        raw_state, pinch_dist = classify_gesture(lm_px)
+                        gesture_state = debouncer.update(raw_state)
+                        is_pinch_active = pinch_dist < PINCH_CLICK_PX
+                        if pinch_dist > PINCH_RELEASE_PX:
+                            pinch_latched = False
+
+                        draw_hand_skeleton(img_display, lm_px, is_pinching=is_pinch_active, alpha=0.35)
+
+                        x1, y1 = smoother.update(lm_px[8][0], lm_px[8][1], time.monotonic())
+                        cursor_pt = (x1, y1)
+                        canvas_x = int(crop_x + (x1 / FRAME_W) * crop_w)
+                        canvas_y = int(crop_y + (y1 / FRAME_H) * crop_h)
+
+                        f_hover_pill = hit_test_pills(x1, y1)
+                        f_swatch_hit = hit_test_swatches(x1, y1)
+                        if f_hover_pill is not None:
+                            hover_tool = f_hover_pill
+                        if f_swatch_hit is not None:
+                            hover_swatch_idx = f_swatch_hit[0]
+
+                        f_in_slider = (
+                            show_size_slider
+                            and SLIDER_X1 <= x1 <= SLIDER_X2
+                            and SLIDER_Y1 <= y1 <= SLIDER_Y2
+                        )
+
+                        if gesture_state == "ZOOM":
+                            xp, yp = 0, 0
+                            if prev_zoom_dist > 0:
+                                delta = pinch_dist - prev_zoom_dist
+                                if abs(delta) > 3.5:
+                                    zoom = max(zoom_min, min(zoom_max, zoom + delta * 0.003))
+                            prev_zoom_dist = pinch_dist
+                            active_mode_label = "Finger"
+                        else:
+                            prev_zoom_dist = 0.0
+
+                        if gesture_state == "SELECT":
+                            xp, yp = 0, 0
+                            active_mode_label = "Finger"
+                            if is_pinch_active and not pinch_latched:
                                 pinch_latched = True
-                                if hover_tool is not None:
-                                    if hover_tool == "save":
-                                        trigger_save()
-                                        continue
-                                    elif hover_tool == "size":
-                                        show_size_slider = not show_size_slider
-                                    elif hover_tool == "color":
-                                        # Focus color swatch row; keep current drawing tool
-                                        show_size_slider = False
-                                    else:
-                                        tool = hover_tool
-                                        show_size_slider = False
-                                elif swatch_hit is not None:
-                                    draw_color = swatch_hit[1]
+                                if f_hover_pill is not None:
+                                    handle_toolbar_action(f_hover_pill)
+                                elif f_swatch_hit is not None:
+                                    color_idx = f_swatch_hit[0]
+                                    draw_color = f_swatch_hit[1]
                                     if tool == "eraser":
                                         tool = "draw"
-                                elif in_slider:
-                                    brush_thickness = int(
-                                        np.clip(
-                                            np.interp(x1, [SLIDER_TRACK_X1, SLIDER_TRACK_X2], [BRUSH_MIN, BRUSH_MAX]),
-                                            BRUSH_MIN,
-                                            BRUSH_MAX,
-                                        )
-                                    )
-
-                    elif gesture_state == "DRAW":
-                        if in_slider:
-                            xp, yp = 0, 0
-                            brush_thickness = int(
-                                np.clip(
-                                    np.interp(x1, [SLIDER_TRACK_X1, SLIDER_TRACK_X2], [BRUSH_MIN, BRUSH_MAX]),
-                                    BRUSH_MIN,
-                                    BRUSH_MAX,
-                                )
-                            )
-                        else:
-                            over_ui = (
-                                (TOOLBAR_X <= x1 <= TOOLBAR_X + TOOLBAR_W and TOOLBAR_Y <= y1 <= TOOLBAR_Y + TOOLBAR_H)
-                                or (y1 >= HUD_RECT[1] - 4)
-                                or (y1 <= 46)
-                            )
-                            if not over_ui:
-                                if tool == "draw":
-                                    if xp == 0 and yp == 0:
-                                        xp, yp = canvas_x, canvas_y
-                                    steps = max(1, int(math.hypot(canvas_x - xp, canvas_y - yp) / 3))
-                                    radius = max(1, brush_thickness // 2)
-                                    for i in range(steps + 1):
-                                        xi = int(xp + (canvas_x - xp) * i / steps)
-                                        yi = int(yp + (canvas_y - yp) * i / steps)
-                                        cv2.circle(drawing_layer, (xi, yi), radius, draw_color, -1, cv2.LINE_AA)
-                                    xp, yp = canvas_x, canvas_y
-                                elif tool == "eraser":
-                                    if xp == 0 and yp == 0:
-                                        xp, yp = canvas_x, canvas_y
-                                    cv2.line(drawing_layer, (xp, yp), (canvas_x, canvas_y), (0, 0, 0), eraser_thickness)
-                                    xp, yp = canvas_x, canvas_y
-                                elif tool == "spray":
-                                    xp, yp = 0, 0
-                                    for _ in range(28):
-                                        ox = random.randint(-brush_thickness, brush_thickness)
-                                        oy = random.randint(-brush_thickness, brush_thickness)
-                                        if ox * ox + oy * oy <= brush_thickness * brush_thickness:
-                                            sx, sy = canvas_x + ox, canvas_y + oy
-                                            if 0 <= sx < FRAME_W and 0 <= sy < FRAME_H:
-                                                cv2.circle(drawing_layer, (sx, sy), 1, draw_color, -1)
-                                elif tool == "crayon":
-                                    if xp == 0 and yp == 0:
-                                        xp, yp = canvas_x, canvas_y
-                                    stroke_w = max(1, brush_thickness // 3)
-                                    for _ in range(5):
-                                        jx1 = xp + random.randint(-3, 3)
-                                        jy1 = yp + random.randint(-3, 3)
-                                        jx2 = canvas_x + random.randint(-3, 3)
-                                        jy2 = canvas_y + random.randint(-3, 3)
-                                        cv2.line(drawing_layer, (jx1, jy1), (jx2, jy2), draw_color, stroke_w, cv2.LINE_AA)
-                                    xp, yp = canvas_x, canvas_y
-                            else:
+                                elif f_in_slider:
+                                    set_slider_from_x(x1)
+                        elif gesture_state == "DRAW":
+                            active_mode_label = "Finger"
+                            if f_in_slider:
                                 xp, yp = 0, 0
+                                set_slider_from_x(x1)
+                            else:
+                                f_over_ui = (
+                                    (TOOLBAR_X <= x1 <= TOOLBAR_X + TOOLBAR_W and TOOLBAR_Y <= y1 <= TOOLBAR_Y + TOOLBAR_H)
+                                    or (y1 >= HUD_RECT[1] - 4)
+                                    or (y1 <= 44)
+                                    or (show_help and 80 <= x1 <= 560 and 128 <= y1 <= 416)
+                                )
+                                if not f_over_ui:
+                                    xp, yp = apply_stroke(canvas_x, canvas_y, xp, yp)
+                                else:
+                                    xp, yp = 0, 0
+                        else:
+                            # PAUSE / IDLE
+                            xp, yp = 0, 0
                     else:
-                        # PAUSE / IDLE
                         xp, yp = 0, 0
-                else:
-                    xp, yp = 0, 0
-                    prev_zoom_dist = 0.0
-                    pinch_latched = False
-                    smoother.reset()
-                    debouncer.update("IDLE")
+                        prev_zoom_dist = 0.0
+                        pinch_latched = False
 
-                # Render modern floating UI widgets
-                draw_title_bar(img_display)
+                # Render UI widgets
+                draw_top_bar(img_display, mouse_mode, show_help)
                 draw_toolbar(img_display, tool, hover_tool, show_size_slider)
-                if show_size_slider:
+                if show_size_slider and not save_modal["active"]:
                     draw_size_slider(img_display, brush_thickness)
-                draw_status_hud(img_display, tool, gesture_state, brush_thickness, draw_color, zoom, fps)
+                if show_help and not save_modal["active"]:
+                    draw_help_overlay(img_display)
+                draw_status_hud(img_display, tool, brush_thickness, draw_color, zoom, fps, active_mode_label)
                 draw_color_swatches(img_display, draw_color, hover_swatch_idx)
 
-                # Fingertip cursor ring (radius = brush_thickness + 6)
-                if cursor_pt is not None:
+                if save_modal["active"] and save_modal["preview"] is not None:
+                    draw_save_card_overlay(img_display, save_modal["filename"], save_modal["preview"])
+
+                # Finger cursor ring (index tip)
+                if cursor_pt is not None and not save_modal["active"]:
                     cx, cy = cursor_pt
                     ring_r = min(46, brush_thickness + 6)
                     ring_col = COL_ACCENT if is_pinch_active else draw_color
                     cv2.circle(img_display, (cx, cy), ring_r, ring_col, 2, cv2.LINE_AA)
                     cv2.circle(img_display, (cx, cy), 3, COL_TEXT_WHITE, -1, cv2.LINE_AA)
 
-                cv2.imshow("Air Canvas", img_display)
+                cv2.imshow(WIN_NAME, img_display)
+                first_frame_shown = True
+
+                # ALWAYS call waitKey(1) to pump Windows message queue
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
+                if key in (ord("q"), ord("Q"), 27):
                     break
-                elif key == ord("r"):
+                elif save_modal["active"]:
+                    if key == ord("3"):
+                        save_modal["active"] = False
+                        contour_points = extract_contour_points(drawing_layer)
+                        if contour_points is not None and export_points_to_json(contour_points):
+                            open_3d_viewer()
+                    elif key in (ord("c"), ord("C")):
+                        save_modal["active"] = False
+                elif key in (ord("d"), ord("D")):
+                    tool = "draw"
+                    show_size_slider = False
+                elif key in (ord("e"), ord("E")):
+                    tool = "eraser"
+                    show_size_slider = False
+                elif key in (ord("s"), ord("S")):
+                    tool = "spray"
+                    show_size_slider = False
+                elif key in (ord("c"), ord("C")):
+                    tool = "crayon"
+                    show_size_slider = False
+                elif key in (ord("b"), ord("B")):
+                    color_idx = (color_idx + 1) % len(PALETTE_COLORS)
+                    draw_color = PALETTE_COLORS[color_idx]
+                    if tool == "eraser":
+                        tool = "draw"
+                elif key in (ord("+"), ord("=")):
+                    brush_thickness = min(BRUSH_MAX, brush_thickness + 2)
+                elif key in (ord("-"), ord("_")):
+                    brush_thickness = max(BRUSH_MIN, brush_thickness - 2)
+                elif key in (ord("z"), ord("Z")):
+                    zoom = min(zoom_max, round(zoom + 0.1, 2))
+                elif key in (ord("x"), ord("X")):
+                    zoom = max(zoom_min, round(zoom - 0.1, 2))
+                elif key in (ord("p"), ord("P")):
+                    trigger_save()
+                elif key in (ord("h"), ord("H")):
+                    show_help = not show_help
+                elif key in (ord("m"), ord("M")):
+                    mouse_mode = not mouse_mode
+                    print(f"Mouse mode: {'ON' if mouse_mode else 'OFF'}")
+                elif key in (ord("r"), ord("R")):
                     drawing_layer[:] = 0
-                    xp, yp = 0, 0
+                    xp = yp = mxp = myp = 0
                     zoom = 1.0
                     tool = "draw"
                     show_size_slider = False
@@ -976,7 +1222,13 @@ def main():
                         open_3d_viewer()
             except Exception as loop_exc:
                 print(f"[Loop error] {loop_exc}")
-                continue
+                cv2.waitKey(1)
+
+            # Frame-rate cap (~30 FPS) to avoid pegging CPU
+            elapsed = time.perf_counter() - iter_start
+            remaining = MIN_FRAME_DT - elapsed
+            if remaining > 0:
+                time.sleep(remaining)
     finally:
         cap.release()
         hands.close()
