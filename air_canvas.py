@@ -97,7 +97,10 @@ CANVAS_W, CANVAS_H = 960, 640
 MAX_FPS = 30.0
 MIN_FRAME_DT = 1.0 / MAX_FPS
 MAX_UNDO = 30
-MAX_LANDMARK_PERSIST_FRAMES = 10
+MAX_LANDMARK_PERSIST_FRAMES = 8
+INDEX_EXTEND_MAX_ANGLE_DEG = 35.0
+SNAP_DROP_MAX_JUMP_PX = 120.0
+SNAP_DROP_MAX_FRAMES = 3
 PINCH_CLICK_PX = 35.0
 PINCH_RELEASE_PX = 44.0
 GESTURE_DEBOUNCE_FRAMES = 3
@@ -222,39 +225,57 @@ class OneEuro1D:
 
 
 class CursorSmoother:
-    def __init__(self, history_len=5, ema_alpha=0.25):
+    """One-Euro / double-EMA smoother with 5-point weighted history and snap-drop."""
+    def __init__(self, history_len=5, alpha_normal=0.35, alpha_still=0.15, still_px=5.0,
+                 snap_jump_px=SNAP_DROP_MAX_JUMP_PX, snap_max_frames=SNAP_DROP_MAX_FRAMES):
         self.fx = OneEuro1D(min_cutoff=1.2, beta=0.03, d_cutoff=1.0)
         self.fy = OneEuro1D(min_cutoff=1.2, beta=0.03, d_cutoff=1.0)
         self.history = collections.deque(maxlen=history_len)
-        self.ema_alpha = ema_alpha
+        self.alpha_normal = alpha_normal
+        self.alpha_still = alpha_still
+        self.still_px = still_px
+        self.snap_jump_px = snap_jump_px
+        self.snap_max_frames = snap_max_frames
+        self.snap_skip_count = 0
         self.initialized = False
         self.last_x = 0.0
         self.last_y = 0.0
 
     def update(self, raw_x, raw_y, t):
-        ex = self.fx.filter(float(raw_x), t)
-        ey = self.fy.filter(float(raw_y), t)
-        self.history.append((ex, ey))
+        rx, ry = float(raw_x), float(raw_y)
+
+        # Snap-drop: ignore sudden >120 px glitch jumps for up to 3 consecutive frames
+        if self.initialized:
+            jump = math.hypot(rx - self.last_x, ry - self.last_y)
+            if jump > self.snap_jump_px and self.snap_skip_count < self.snap_max_frames:
+                self.snap_skip_count += 1
+                return int(round(self.last_x)), int(round(self.last_y))
+            self.snap_skip_count = 0
+
+        self.history.append((rx, ry))
         weights = list(range(1, len(self.history) + 1))
         w_sum = sum(weights)
         wx = sum(p[0] * w for p, w in zip(self.history, weights)) / w_sum
         wy = sum(p[1] * w for p, w in zip(self.history, weights)) / w_sum
+
+        ex = self.fx.filter(wx, t)
+        ey = self.fy.filter(wy, t)
+
         if not self.initialized:
-            self.last_x, self.last_y = wx, wy
+            self.last_x, self.last_y = ex, ey
             self.initialized = True
         else:
-            tx = 0.55 * ex + 0.45 * wx
-            ty = 0.55 * ey + 0.45 * wy
-            dist = math.hypot(tx - self.last_x, ty - self.last_y)
-            alpha = min(0.85, self.ema_alpha + dist * 0.015)
-            self.last_x += alpha * (tx - self.last_x)
-            self.last_y += alpha * (ty - self.last_y)
+            move_dist = math.hypot(ex - self.last_x, ey - self.last_y)
+            alpha_pos = self.alpha_still if move_dist < self.still_px else self.alpha_normal
+            self.last_x += alpha_pos * (ex - self.last_x)
+            self.last_y += alpha_pos * (ey - self.last_y)
         return int(round(self.last_x)), int(round(self.last_y))
 
     def reset(self):
         self.fx.reset()
         self.fy.reset()
         self.history.clear()
+        self.snap_skip_count = 0
         self.initialized = False
 
 
@@ -277,8 +298,14 @@ def _segment_angle_deg(p1, p2, p3):
     return math.degrees(math.acos(cos_t))
 
 
+def is_index_extended(lm_px):
+    """Confirm index finger is extended via angle(MCP->PIP, PIP->TIP) < 35 deg and tip.y < pip.y."""
+    ang = _segment_angle_deg(lm_px[5], lm_px[6], lm_px[8])
+    return ang < INDEX_EXTEND_MAX_ANGLE_DEG and lm_px[8][1] < lm_px[6][1]
+
+
 def detect_fingers(lm_px):
-    """Detect (thumb, index, middle, ring, pinky) using MCP->PIP vs PIP->TIP < 45 deg."""
+    """Detect (thumb, index, middle, ring, pinky) using MCP->PIP vs PIP->TIP vector angles."""
     def finger_up(mcp_i, pip_i, tip_i):
         ang = _segment_angle_deg(lm_px[mcp_i], lm_px[pip_i], lm_px[tip_i])
         return ang < 45.0 and lm_px[tip_i][1] < lm_px[pip_i][1]
@@ -288,7 +315,7 @@ def detect_fingers(lm_px):
     thumb_up = thumb_ang < 45.0 and thumb_away
     return (
         thumb_up,
-        finger_up(5, 6, 8),
+        is_index_extended(lm_px),
         finger_up(9, 10, 12),
         finger_up(13, 14, 16),
         finger_up(17, 18, 20),
@@ -419,9 +446,9 @@ class HandCameraWorker(QThread):
                     base_options=base_options,
                     running_mode=mp_vision.RunningMode.VIDEO,
                     num_hands=1,
-                    min_hand_detection_confidence=0.6,
-                    min_hand_presence_confidence=0.6,
-                    min_tracking_confidence=0.6,
+                    min_hand_detection_confidence=0.65,
+                    min_hand_presence_confidence=0.65,
+                    min_tracking_confidence=0.65,
                 )
                 hands = mp_vision.HandLandmarker.create_from_options(options)
             except Exception as exc:
@@ -596,6 +623,7 @@ class CanvasWidget(QWidget):
         self.hand_active = False
         self.cursor_canvas = None   # (cx, cy) in canvas coords
         self.thumb_canvas = None
+        self.index_extended = False
         self.is_pinching = False
         self.gesture_state = "IDLE"
 
@@ -854,28 +882,19 @@ class CanvasWidget(QWidget):
             else:
                 p.drawLine(w1, w2)
 
-        # Hand cursor ring + thumb dot + pinch highlight
+        # Index-finger cursor ring (green when extended/drawing, gray when idle)
         if self.cursor_canvas is not None and self.drawing_enabled:
             nx = (self.cursor_canvas[0] - ox) / max(1.0, zw)
             ny = (self.cursor_canvas[1] - oy) / max(1.0, zh)
             cpos = QPointF(r.x() + nx * r.width(), r.y() + ny * r.height())
-            ring_col = QColor("#2563EB") if self.is_pinching else QColor(self.color_hex)
-            rad = max(8, self.brush_size + 5)
+            ring_col = QColor("#22C55E") if self.index_extended else QColor("#9CA3AF")
+            rad = self.brush_size + 6
             p.setPen(QPen(ring_col, 2.2))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(cpos, rad, rad)
+            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(ring_col)
             p.drawEllipse(cpos, 3, 3)
-
-            if self.thumb_canvas is not None:
-                tnx = (self.thumb_canvas[0] - ox) / max(1.0, zw)
-                tny = (self.thumb_canvas[1] - oy) / max(1.0, zh)
-                tpos = QPointF(r.x() + tnx * r.width(), r.y() + tny * r.height())
-                p.setPen(QPen(ring_col, 1.5 if self.is_pinching else 1.0, Qt.PenStyle.DashLine))
-                p.drawLine(tpos, cpos)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(ring_col if self.is_pinching else QColor("#64748B"))
-                p.drawEllipse(tpos, 4.5, 4.5)
 
         # Subtle PiP webcam preview in bottom-right corner when active
         if self.cam_frame_bgr is not None and self.drawing_enabled:
@@ -886,13 +905,11 @@ class CanvasWidget(QWidget):
             preview = self.cam_frame_bgr.copy()
             if self.lm_norm is not None:
                 pts = [(int(lx * CAM_W), int(ly * CAM_H)) for lx, ly in self.lm_norm]
-                overlay = preview.copy()
-                for a, b in HAND_CONNECTIONS:
-                    if a < len(pts) and b < len(pts):
-                        cv2.line(overlay, pts[a], pts[b], (235, 99, 37), 2, cv2.LINE_AA)
-                for idx, pt in enumerate(pts):
-                    cv2.circle(overlay, pt, 4 if idx in (4, 8) else 2, (255, 255, 255), -1, cv2.LINE_AA)
-                cv2.addWeighted(overlay, 0.72, preview, 0.28, 0, preview)
+                line_col = (94, 197, 34) if self.index_extended else (175, 163, 156)
+                cv2.line(preview, pts[5], pts[6], line_col, 2, cv2.LINE_AA)
+                cv2.line(preview, pts[6], pts[8], line_col, 2, cv2.LINE_AA)
+                cv2.circle(preview, pts[6], 4, line_col, -1, cv2.LINE_AA)
+                cv2.circle(preview, pts[8], 5, line_col, -1, cv2.LINE_AA)
             rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
             cam_img = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
             p.save()
@@ -1090,7 +1107,7 @@ class AirCanvasWindow(QMainWindow):
         self.pinch_latched = False
         self.hand_stroke_started = False
 
-        self.smoother = CursorSmoother(history_len=5, ema_alpha=0.25)
+        self.smoother = CursorSmoother(history_len=5, alpha_normal=0.35, alpha_still=0.15, still_px=5.0)
         self.debouncer = GestureDebouncer(required_frames=GESTURE_DEBOUNCE_FRAMES)
 
         self._build_ui()
@@ -1582,6 +1599,9 @@ class AirCanvasWindow(QMainWindow):
 
         if self.drawing_active and self.last_lm_norm is not None:
             lm_px = [(int(round(lx * CAM_W)), int(round(ly * CAM_H))) for lx, ly in self.last_lm_norm]
+            idx_extended = is_index_extended(lm_px)
+            self.canvas.index_extended = idx_extended
+
             raw_state, pinch_dist = classify_gesture(lm_px)
             state = self.debouncer.update(raw_state)
             self.canvas.gesture_state = state
@@ -1590,14 +1610,26 @@ class AirCanvasWindow(QMainWindow):
             if pinch_dist > PINCH_RELEASE_PX:
                 self.pinch_latched = False
 
-            raw_cx = self.last_lm_norm[8][0] * CANVAS_W
-            raw_cy = self.last_lm_norm[8][1] * CANVAS_H
-            sx, sy = self.smoother.update(raw_cx, raw_cy, time.monotonic())
-            self.canvas.cursor_canvas = (sx, sy)
-            self.canvas.thumb_canvas = (
-                int(round(self.last_lm_norm[4][0] * CANVAS_W)),
-                int(round(self.last_lm_norm[4][1] * CANVAS_H)),
-            )
+            # Map landmark 8 (index tip) from camera space to zoomed canvas space BEFORE smoothing
+            index_x = self.last_lm_norm[8][0] * CAM_W
+            index_y = self.last_lm_norm[8][1] * CAM_H
+            crop_w = CANVAS_W / self.canvas.zoom
+            crop_h = CANVAS_H / self.canvas.zoom
+            crop_x = (CANVAS_W - crop_w) / 2.0
+            crop_y = (CANVAS_H - crop_h) / 2.0
+            canvas_x = int(crop_x + (index_x / CAM_W) * crop_w)
+            canvas_y = int(crop_y + (index_y / CAM_H) * crop_h)
+            canvas_x = max(0, min(CANVAS_W - 1, canvas_x))
+            canvas_y = max(0, min(CANVAS_H - 1, canvas_y))
+
+            # Only update cursor position when index finger is actually extended
+            if idx_extended:
+                sx, sy = self.smoother.update(canvas_x, canvas_y, time.monotonic())
+                self.canvas.cursor_canvas = (sx, sy)
+            elif self.canvas.cursor_canvas is not None:
+                sx, sy = self.canvas.cursor_canvas
+            else:
+                sx, sy = canvas_x, canvas_y
 
             if state == "ZOOM":
                 self.canvas.prev_f = None
@@ -1610,7 +1642,7 @@ class AirCanvasWindow(QMainWindow):
             else:
                 self.prev_zoom_dist = 0.0
 
-            if state == "DRAW" and self.canvas.tool in ("draw", "eraser", "spray", "crayon"):
+            if idx_extended and state == "DRAW" and self.canvas.tool in ("draw", "eraser", "spray", "crayon"):
                 if not self.hand_stroke_started:
                     self.canvas.push_undo()
                     self.hand_stroke_started = True
@@ -1621,6 +1653,7 @@ class AirCanvasWindow(QMainWindow):
                 if state == "SELECT" and is_pinch and not self.pinch_latched:
                     self.pinch_latched = True
         else:
+            self.canvas.index_extended = False
             self.canvas.cursor_canvas = None
             self.canvas.thumb_canvas = None
             self.canvas.prev_f = None
