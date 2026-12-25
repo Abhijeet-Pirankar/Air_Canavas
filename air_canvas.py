@@ -1,28 +1,23 @@
 """
-Air Canvas — Modern OpenCV + MediaPipe Hand-Tracking Drawing App.
+Air Canvas v1.0 — Modern Light-Theme PyQt6 + OpenCV + MediaPipe Hand-Tracking App.
 
-Gesture States (debounced over 3 consecutive frames, rotation-aware vector angles):
-  - DRAW   : Index finger extended only                    -> Draw with active tool / drag size slider
-  - SELECT : Index + middle fingers extended               -> Hover toolbar & color swatches (pen lifted)
-  - CLICK  : Thumb + index pinch (< 35 px normalized)      -> Click/activate hovered toolbar pill or swatch
-  - ZOOM   : Index + middle + ring fingers extended        -> Adjust zoom (0.6x-2.5x) via thumb-index distance
+Gesture States (debounced over 3 frames, vector math MCP->PIP vs PIP->TIP < 45 deg):
+  - DRAW   : Index finger extended only                    -> Draw with active tool
+  - SELECT : Index + middle fingers extended               -> Hover / lift pen
+  - CLICK  : Thumb + index pinch (< 35 px normalized)      -> Activate action (toggle / swatch)
+  - ZOOM   : Index + middle + ring fingers extended        -> Adjust zoom (0.6x-2.5x)
   - PAUSE  : All 5 fingers extended (open palm)            -> Lift pen, pause drawing
   - IDLE   : Fist (all fingers down) or other posture      -> Pen lifted
 
-Keyboard Shortcuts (always active):
-  - D       : Draw tool          - E     : Eraser tool
-  - S       : Spray tool         - C     : Crayon tool
-  - B       : Cycle color        - +/-   : Increase / decrease brush size (2-40)
-  - Z / X   : Zoom in / out      - P     : Save PNG (opens in-window save card)
-  - 3       : Convert to 3D      - R     : Reset canvas, zoom, and tool
-  - M       : Toggle mouse mode  - H     : Toggle help overlay
-  - Q / ESC : Quit
-
-Mouse Controls (active when Mouse Mode is ON or no hand is detected):
-  - Left click + drag on canvas      : Draw with active tool / color / size
-  - Left click on toolbar pill       : Select tool / toggle size slider / save
-  - Left click on color circle       : Pick drawing color
-  - Left click + drag on size slider : Change brush size
+Keyboard Shortcuts:
+  - D          : Draw tool          - E        : Eraser tool
+  - S          : Spray tool         - C        : Crayon tool
+  - B          : Cycle color        - + / -    : Brush size (2-40 px)
+  - Z / X      : Zoom in / out      - P        : Save PNG (aircanvas_<n>.png)
+  - 3          : Export points.json & open 3D viewer (http://localhost:8000/viewer.html)
+  - U / Ctrl+Z : Undo               - Y / Ctrl+Y: Redo
+  - M          : Toggle Mouse Mode  - H        : Help dialog
+  - Q / ESC    : Quit
 """
 
 import collections
@@ -49,95 +44,75 @@ except Exception as exc:
     print(f"Details: {exc}")
     sys.exit(1)
 
+try:
+    from PyQt6.QtCore import QByteArray, QPointF, QRectF, QSize, Qt, QThread, pyqtSignal
+    from PyQt6.QtGui import (
+        QAction,
+        QColor,
+        QFont,
+        QIcon,
+        QImage,
+        QKeySequence,
+        QPainter,
+        QPainterPath,
+        QPen,
+        QPixmap,
+        QShortcut,
+    )
+    from PyQt6.QtSvg import QSvgRenderer
+    from PyQt6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QColorDialog,
+        QComboBox,
+        QDialog,
+        QFrame,
+        QHBoxLayout,
+        QInputDialog,
+        QLabel,
+        QMainWindow,
+        QMessageBox,
+        QPushButton,
+        QSizePolicy,
+        QSlider,
+        QSpacerItem,
+        QToolButton,
+        QVBoxLayout,
+        QWidget,
+    )
+except Exception as exc:
+    print("PyQt6 failed to load. Run: pip install PyQt6")
+    print(f"Details: {exc}")
+    sys.exit(1)
+
+
 # ---------------------------------------------------------------------------
-# Paths & Constants
+# Constants & Palette
 # ---------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "hand_landmarker.task")
 HTTP_PORT = 8000
-WIN_NAME = "Air Canvas"
-FRAME_W, FRAME_H = 640, 480
-WIN_INIT_W, WIN_INIT_H = 1280, 720
+CAM_W, CAM_H = 640, 480
+CANVAS_W, CANVAS_H = 960, 640
 MAX_FPS = 30.0
 MIN_FRAME_DT = 1.0 / MAX_FPS
-
-# Temporal landmark persistence (keeps last hand for up to N missed frames)
+MAX_UNDO = 30
 MAX_LANDMARK_PERSIST_FRAMES = 10
-
-# Theme palette (BGR for OpenCV)
-COL_BG_SLATE = (42, 23, 15)        # #0F172A
-COL_GLASS = (39, 24, 17)           # #111827
-COL_BORDER = (81, 55, 55)          # #374151
-COL_ACCENT = (238, 211, 34)        # #22D3EE (cyan/teal)
-COL_PILL_IDLE = (59, 41, 30)       # #1E293B
-COL_PILL_HOVER = (86, 62, 42)
-COL_TEXT_WHITE = (252, 250, 248)   # #F8FAFC
-COL_TEXT_MUTED = (184, 163, 148)   # #94A3B8
-COL_TEXT_DARK = (24, 18, 12)
-COL_SKELETON = (210, 195, 160)
-COL_GREEN = (153, 211, 52)         # #34D399
-
-# 8 modern drawing colors (BGR)
-PALETTE_COLORS = [
-    (238, 211, 34),   # Cyan    #22D3EE
-    (153, 211, 52),   # Emerald #34D399
-    (36, 191, 251),   # Amber   #FBBF24
-    (133, 113, 251),  # Coral   #FB7185
-    (250, 139, 167),  # Violet  #A78BFA
-    (248, 189, 56),   # Sky     #38BDF8
-    (53, 230, 163),   # Lime    #A3E635
-    (249, 245, 241),  # White   #F1F5F9
-]
-
-# Top bar widgets (y=8..42)
-HELP_BADGE_RECT = (12, 8, 124, 38)
-TITLE_RECT = (175, 8, 465, 42)
-MOUSE_BADGE_RECT = (496, 8, 628, 38)
-
-# Toolbar layout: 520x70 floating widget centered below title bar
-TOOLBAR_W, TOOLBAR_H = 520, 70
-TOOLBAR_X = (FRAME_W - TOOLBAR_W) // 2  # 60
-TOOLBAR_Y = 48
-TOOL_LABELS = [
-    ("draw", "DRAW"),
-    ("eraser", "ERASE"),
-    ("spray", "SPRAY"),
-    ("crayon", "CRAYON"),
-    ("color", "COLOR"),
-    ("size", "SIZE"),
-    ("save", "SAVE"),
-]
-PILL_W, PILL_H, PILL_RADIUS = 60, 50, 8
-PILL_GAP = 12
-PILL_PAD_X = 14
-PILL_PAD_Y = (TOOLBAR_H - PILL_H) // 2  # 10
-
-# Horizontal size slider popover (shown below toolbar when SIZE is active)
-SLIDER_X1, SLIDER_Y1 = 160, 126
-SLIDER_X2, SLIDER_Y2 = 480, 170   # 44px tall for generous hitbox
-SLIDER_TRACK_X1, SLIDER_TRACK_X2 = SLIDER_X1 + 22, SLIDER_X2 - 74
-SLIDER_TRACK_Y = (SLIDER_Y1 + SLIDER_Y2) // 2
-BRUSH_MIN, BRUSH_MAX = 2, 40
-
-# Bottom-left status HUD pill & bottom-right color swatch pill
-HUD_RECT = (12, 434, 358, 470)
-SWATCH_PANEL_RECT = (368, 434, 628, 470)
-SWATCH_RADIUS = 8
-SWATCH_SPACING = 30
-SWATCH_START_X = SWATCH_PANEL_RECT[0] + 25
-SWATCH_CY = (SWATCH_PANEL_RECT[1] + SWATCH_PANEL_RECT[3]) // 2
-
-# In-window Save Card button rects
-SAVE_CARD_RECT = (110, 82, 530, 398)
-SAVE_BTN_3D = (145, 330, 325, 376)      # 180x46 (>=44x44)
-SAVE_BTN_QUIT = (345, 330, 495, 376)    # 150x46 (>=44x44)
-
-# Pinch thresholds (normalized px) & debounce frame count
 PINCH_CLICK_PX = 35.0
 PINCH_RELEASE_PX = 44.0
 GESTURE_DEBOUNCE_FRAMES = 3
+BRUSH_MIN, BRUSH_MAX = 2, 40
 
-# Hand connections (prefer mp.solutions.hands.HAND_CONNECTIONS, fallback static)
+# Color swatches (hex + display name)
+PRESET_COLORS = [
+    ("#2563EB", "Blue"),
+    ("#EF4444", "Red"),
+    ("#16A34A", "Green"),
+    ("#FACC15", "Yellow"),
+    ("#111827", "Black"),
+]
+
+# Hand connections
 try:
     HAND_CONNECTIONS = list(mp.solutions.hands.HAND_CONNECTIONS)
 except Exception:
@@ -154,352 +129,56 @@ _http_server = None
 
 
 # ---------------------------------------------------------------------------
-# Precomputed Visual Assets & Rounded Drawing Helpers
+# Inline Crisp SVG Icons
 # ---------------------------------------------------------------------------
-def build_vignette_mask(width=FRAME_W, height=FRAME_H, strength=0.36):
-    """Subtle radial vignette alpha mask (0 at center, strength at corners)."""
-    y, x = np.ogrid[:height, :width]
-    cx, cy = width / 2.0, height / 2.0
-    rx = (x - cx) / cx
-    ry = (y - cy) / cy
-    dist = np.sqrt(rx * rx + ry * ry)
-    alpha = np.clip((dist - 0.55) / 0.85, 0.0, 1.0) ** 1.6 * strength
-    return alpha[:, :, np.newaxis].astype(np.float32)
-
-
-def draw_rounded_rect(img, pt1, pt2, color, radius=8, thickness=-1, line_type=cv2.LINE_AA):
-    """Draw a filled or stroked rounded rectangle."""
-    x1, y1 = int(pt1[0]), int(pt1[1])
-    x2, y2 = int(pt2[0]), int(pt2[1])
-    r = max(0, min(int(radius), (x2 - x1) // 2, (y2 - y1) // 2))
-
-    if thickness < 0:
-        cv2.rectangle(img, (x1 + r, y1), (x2 - r, y2), color, -1, line_type)
-        cv2.rectangle(img, (x1, y1 + r), (x2, y2 - r), color, -1, line_type)
-        cv2.circle(img, (x1 + r, y1 + r), r, color, -1, line_type)
-        cv2.circle(img, (x2 - r, y1 + r), r, color, -1, line_type)
-        cv2.circle(img, (x1 + r, y2 - r), r, color, -1, line_type)
-        cv2.circle(img, (x2 - r, y2 - r), r, color, -1, line_type)
-    else:
-        cv2.line(img, (x1 + r, y1), (x2 - r, y1), color, thickness, line_type)
-        cv2.line(img, (x1 + r, y2), (x2 - r, y2), color, thickness, line_type)
-        cv2.line(img, (x1, y1 + r), (x1, y2 - r), color, thickness, line_type)
-        cv2.line(img, (x2, y1 + r), (x2, y2 - r), color, thickness, line_type)
-        cv2.ellipse(img, (x1 + r, y1 + r), (r, r), 180, 0, 90, color, thickness, line_type)
-        cv2.ellipse(img, (x2 - r, y1 + r), (r, r), 270, 0, 90, color, thickness, line_type)
-        cv2.ellipse(img, (x1 + r, y2 - r), (r, r), 90, 0, 90, color, thickness, line_type)
-        cv2.ellipse(img, (x2 - r, y2 - r), (r, r), 0, 0, 90, color, thickness, line_type)
-
-
-def blend_glass_panel(img, x1, y1, x2, y2, bg_color=COL_GLASS, alpha=0.80, radius=12, border_color=COL_BORDER):
-    """Draw a dark translucent rounded glass panel with a subtle 1px border."""
-    h, w = img.shape[:2]
-    cx1, cy1 = max(0, x1), max(0, y1)
-    cx2, cy2 = min(w, x2), min(h, y2)
-    if cx2 <= cx1 or cy2 <= cy1:
-        return
-    roi = img[cy1:cy2, cx1:cx2]
-    overlay = roi.copy()
-    mask = np.zeros((cy2 - cy1, cx2 - cx1), dtype=np.uint8)
-    draw_rounded_rect(mask, (0, 0), (cx2 - cx1 - 1, cy2 - cy1 - 1), 255, radius=radius, thickness=-1)
-    overlay[mask > 0] = bg_color
-    blended = cv2.addWeighted(overlay, alpha, roi, 1.0 - alpha, 0)
-    roi[mask > 0] = blended[mask > 0]
-    if border_color is not None:
-        draw_rounded_rect(img, (x1, y1), (x2, y2), border_color, radius=radius, thickness=1)
-
-
-def draw_spaced_text(img, text, center_x, y, font, scale, color, thickness=1, spacing=3):
-    """Draw horizontally centered letter-spaced text."""
-    widths = [cv2.getTextSize(ch, font, scale, thickness)[0][0] for ch in text]
-    total_w = sum(widths) + spacing * max(0, len(text) - 1)
-    cur_x = int(center_x - total_w / 2)
-    for ch, cw in zip(text, widths):
-        cv2.putText(img, ch, (cur_x, y), font, scale, color, thickness, cv2.LINE_AA)
-        cur_x += cw + spacing
-
-
-def draw_tool_icon(img, tool_id, cx, cy, color):
-    """Draw a minimal crisp geometric icon inside a toolbar pill."""
-    if tool_id == "draw":
-        pts = np.array([[cx - 6, cy + 5], [cx - 4, cy + 1], [cx + 4, cy - 7], [cx + 7, cy - 4], [cx - 1, cy + 4]], np.int32)
-        cv2.polylines(img, [pts], True, color, 1, cv2.LINE_AA)
-    elif tool_id == "eraser":
-        pts = np.array([[cx - 7, cy + 2], [cx - 1, cy - 5], [cx + 7, cy + 1], [cx + 1, cy + 6]], np.int32)
-        cv2.polylines(img, [pts], True, color, 1, cv2.LINE_AA)
-        cv2.line(img, (cx - 4, cy + 6), (cx + 7, cy + 6), color, 1, cv2.LINE_AA)
-    elif tool_id == "spray":
-        for dx, dy in [(-5, -3), (-1, -5), (3, -3), (5, 0), (-3, 1), (1, 0), (4, 4), (-2, 5), (1, 4)]:
-            cv2.circle(img, (cx + dx, cy + dy), 1, color, -1, cv2.LINE_AA)
-    elif tool_id == "crayon":
-        cv2.line(img, (cx - 6, cy + 4), (cx + 5, cy - 5), color, 2, cv2.LINE_AA)
-        cv2.line(img, (cx - 5, cy + 6), (cx + 6, cy - 3), color, 1, cv2.LINE_AA)
-    elif tool_id == "color":
-        cv2.circle(img, (cx, cy), 6, color, 1, cv2.LINE_AA)
-        cv2.circle(img, (cx - 2, cy - 1), 2, color, -1, cv2.LINE_AA)
-        cv2.circle(img, (cx + 3, cy - 1), 1, color, -1, cv2.LINE_AA)
-        cv2.circle(img, (cx + 1, cy + 3), 1, color, -1, cv2.LINE_AA)
-    elif tool_id == "size":
-        cv2.circle(img, (cx - 5, cy + 1), 2, color, -1, cv2.LINE_AA)
-        cv2.circle(img, (cx + 3, cy), 5, color, 1, cv2.LINE_AA)
-    elif tool_id == "save":
-        cv2.rectangle(img, (cx - 6, cy - 6), (cx + 6, cy + 6), color, 1, cv2.LINE_AA)
-        cv2.rectangle(img, (cx - 3, cy - 6), (cx + 3, cy - 2), color, 1, cv2.LINE_AA)
-        cv2.rectangle(img, (cx - 3, cy + 1), (cx + 3, cy + 6), color, 1, cv2.LINE_AA)
-
-
-# ---------------------------------------------------------------------------
-# UI Layout Hitboxes & Renderers (min 44x44 effective hitboxes)
-# ---------------------------------------------------------------------------
-def get_pill_rects():
-    """Return list of (tool_id, label, (x1, y1, x2, y2)) for toolbar pills."""
-    rects = []
-    for i, (tid, label) in enumerate(TOOL_LABELS):
-        px1 = TOOLBAR_X + PILL_PAD_X + i * (PILL_W + PILL_GAP)
-        py1 = TOOLBAR_Y + PILL_PAD_Y
-        rects.append((tid, label, (px1, py1, px1 + PILL_W, py1 + PILL_H)))
-    return rects
-
-
-def get_swatch_centers():
-    """Return list of (index, color_bgr, (cx, cy)) for color swatches."""
-    return [
-        (i, col, (SWATCH_START_X + i * SWATCH_SPACING, SWATCH_CY))
-        for i, col in enumerate(PALETTE_COLORS)
-    ]
-
-
-PILL_RECTS = get_pill_rects()
-SWATCH_CENTERS = get_swatch_centers()
-
-
-def _in_rect(x, y, rect):
-    return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
-
-
-def hit_test_pills(x, y):
-    """Generous 60x50+ pill hitbox (adds 4px vertical tolerance)."""
-    for tid, _, (x1, y1, x2, y2) in PILL_RECTS:
-        if (x1 - 4) <= x <= (x2 + 4) and (y1 - 6) <= y <= (y2 + 6):
-            return tid
-    return None
-
-
-def hit_test_swatches(x, y):
-    """44px-tall Voronoi swatch row hitbox so every color circle is easy to hit."""
-    px1, py1, px2, py2 = SWATCH_PANEL_RECT
-    if (px1 - 4) <= x <= (px2 + 4) and (py1 - 8) <= y <= (py2 + 8):
-        nearest = min(SWATCH_CENTERS, key=lambda item: abs(x - item[2][0]))
-        return nearest[0], nearest[1]
-    return None
-
-
-def draw_top_bar(img, mouse_mode, help_open):
-    """Top bar: [H] Help badge, centered AIR CANVAS title, Mouse Mode badge."""
-    # Help badge (left)
-    hx1, hy1, hx2, hy2 = HELP_BADGE_RECT
-    blend_glass_panel(img, hx1, hy1, hx2, hy2, bg_color=COL_ACCENT if help_open else COL_GLASS, alpha=0.80, radius=8)
-    hcol = COL_TEXT_DARK if help_open else COL_TEXT_WHITE
-    cv2.putText(img, "H: Help", (hx1 + 26, hy2 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.40, hcol, 1, cv2.LINE_AA)
-
-    # Title bar (center)
-    blend_glass_panel(img, *TITLE_RECT, bg_color=COL_GLASS, alpha=0.74, radius=10)
-    draw_spaced_text(img, "AIR CANVAS", FRAME_W // 2, 23, cv2.FONT_HERSHEY_SIMPLEX, 0.44, COL_TEXT_WHITE, 1, spacing=3)
-    subtitle = "OpenCV + MediaPipe  |  Hand Tracking"
-    sw = cv2.getTextSize(subtitle, cv2.FONT_HERSHEY_SIMPLEX, 0.30, 1)[0][0]
-    cv2.putText(img, subtitle, ((FRAME_W - sw) // 2, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.30, COL_TEXT_MUTED, 1, cv2.LINE_AA)
-
-    # Mouse mode badge (right)
-    mx1, my1, mx2, my2 = MOUSE_BADGE_RECT
-    blend_glass_panel(img, mx1, my1, mx2, my2, bg_color=COL_GLASS, alpha=0.80, radius=8)
-    dot_col = COL_GREEN if mouse_mode else COL_TEXT_MUTED
-    cv2.circle(img, (mx1 + 14, (my1 + my2) // 2), 4, dot_col, -1, cv2.LINE_AA)
-    label = "Mouse Mode: ON" if mouse_mode else "Mouse Mode: OFF"
-    cv2.putText(img, label, (mx1 + 24, my2 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.34, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-
-
-def draw_toolbar(img, active_tool, hover_tool, show_size_slider):
-    """Compact 520x70 rounded dark-glass floating toolbar."""
-    blend_glass_panel(
-        img,
-        TOOLBAR_X,
-        TOOLBAR_Y,
-        TOOLBAR_X + TOOLBAR_W,
-        TOOLBAR_Y + TOOLBAR_H,
-        bg_color=COL_GLASS,
-        alpha=0.82,
-        radius=12,
-        border_color=COL_BORDER,
+def _svg_pixmap(svg_body, size=24, color="#111827", viewbox="0 0 24 24"):
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{viewbox}" '
+        f'width="{size}" height="{size}" fill="none" stroke="{color}" '
+        f'stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'
+        f"{svg_body}</svg>"
     )
-    for tid, label, (x1, y1, x2, y2) in PILL_RECTS:
-        is_active = (tid == active_tool) or (tid == "size" and show_size_slider)
-        is_hover = (tid == hover_tool)
-
-        if is_active:
-            draw_rounded_rect(img, (x1, y1), (x2, y2), COL_ACCENT, radius=PILL_RADIUS, thickness=-1)
-            if is_hover:
-                draw_rounded_rect(img, (x1, y1), (x2, y2), COL_TEXT_WHITE, radius=PILL_RADIUS, thickness=1)
-            fg_icon = COL_TEXT_DARK
-            fg_text = COL_TEXT_DARK
-        elif is_hover:
-            draw_rounded_rect(img, (x1, y1), (x2, y2), COL_PILL_HOVER, radius=PILL_RADIUS, thickness=-1)
-            draw_rounded_rect(img, (x1, y1), (x2, y2), COL_ACCENT, radius=PILL_RADIUS, thickness=1)
-            fg_icon = COL_TEXT_WHITE
-            fg_text = COL_TEXT_WHITE
-        else:
-            draw_rounded_rect(img, (x1, y1), (x2, y2), COL_PILL_IDLE, radius=PILL_RADIUS, thickness=-1)
-            draw_rounded_rect(img, (x1, y1), (x2, y2), COL_BORDER, radius=PILL_RADIUS, thickness=1)
-            fg_icon = COL_TEXT_MUTED
-            fg_text = COL_TEXT_MUTED
-
-        cx = (x1 + x2) // 2
-        draw_tool_icon(img, tid, cx, y1 + 19, fg_icon)
-        ts = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.34, 1)[0]
-        cv2.putText(img, label, (cx - ts[0] // 2, y2 - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.34, fg_text, 1, cv2.LINE_AA)
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    renderer.render(p)
+    p.end()
+    return pm
 
 
-def draw_size_slider(img, brush_thickness):
-    """Horizontal floating brush-size slider (2-40 px)."""
-    blend_glass_panel(img, SLIDER_X1, SLIDER_Y1, SLIDER_X2, SLIDER_Y2, bg_color=COL_GLASS, alpha=0.88, radius=10)
-    cv2.line(img, (SLIDER_TRACK_X1, SLIDER_TRACK_Y), (SLIDER_TRACK_X2, SLIDER_TRACK_Y), COL_BORDER, 4, cv2.LINE_AA)
-    t = (brush_thickness - BRUSH_MIN) / float(BRUSH_MAX - BRUSH_MIN)
-    knob_x = int(SLIDER_TRACK_X1 + t * (SLIDER_TRACK_X2 - SLIDER_TRACK_X1))
-    cv2.line(img, (SLIDER_TRACK_X1, SLIDER_TRACK_Y), (knob_x, SLIDER_TRACK_Y), COL_ACCENT, 4, cv2.LINE_AA)
-    cv2.circle(img, (knob_x, SLIDER_TRACK_Y), 11, COL_ACCENT, -1, cv2.LINE_AA)
-    cv2.circle(img, (knob_x, SLIDER_TRACK_Y), 11, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-    cv2.putText(img, f"{brush_thickness}px", (SLIDER_TRACK_X2 + 14, SLIDER_TRACK_Y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COL_TEXT_WHITE, 1, cv2.LINE_AA)
+def _svg_icon(svg_body, size=24, color="#111827"):
+    return QIcon(_svg_pixmap(svg_body, size=size, color=color))
 
 
-def draw_color_swatches(img, selected_color, hover_idx):
-    """Floating bottom-right color swatch row with 8 selectable circles."""
-    x1, y1, x2, y2 = SWATCH_PANEL_RECT
-    blend_glass_panel(img, x1, y1, x2, y2, bg_color=COL_GLASS, alpha=0.82, radius=10)
-    for idx, col, (cx, cy) in SWATCH_CENTERS:
-        cv2.circle(img, (cx, cy), SWATCH_RADIUS, col, -1, cv2.LINE_AA)
-        if col == selected_color:
-            cv2.circle(img, (cx, cy), SWATCH_RADIUS + 3, COL_TEXT_WHITE, 2, cv2.LINE_AA)
-        elif idx == hover_idx:
-            cv2.circle(img, (cx, cy), SWATCH_RADIUS + 3, COL_ACCENT, 1, cv2.LINE_AA)
+SVG_APP_LOGO = (
+    '<path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z" fill="#2563EB" stroke="#2563EB"/>'
+    '<path d="M16 8L2 22" stroke="#1D4ED8" stroke-width="2"/>'
+    '<path d="M17.5 15H9" stroke="#FFFFFF" stroke-width="1.6"/>'
+)
+SVG_SELECT = '<path d="M5 3l14 9-6 1.5L10.5 20z" fill="currentColor" stroke="none"/>'.replace("currentColor", "{c}")
+SVG_DRAW = '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/>'
+SVG_SHAPE = '<rect x="4" y="4" width="16" height="16" rx="3"/>'
+SVG_TEXT = '<path d="M5 6V4h14v2"/><path d="M12 4v16"/><path d="M9 20h6"/>'
+SVG_ERASER = '<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>'
+SVG_CLEAR = '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/>'
+SVG_UNDO = '<path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>'
+SVG_REDO = '<path d="M15 14l5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>'
+SVG_BRUSH = '<path d="m9.06 11.9 8.07-8.06a2.85 2.85 0 1 1 4.03 4.03l-8.06 8.08"/><path d="M7.07 14.94c-1.66 0-3 1.35-3 3.02 0 1.33-2.5 1.52-2 2.02 1.08 1.1 2.49 2.02 4 2.02 2.2 0 4-1.8 4-4.04a3.01 3.01 0 0 0-3-3.02z"/>'
+SVG_MONITOR = '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>'
+SVG_HAND_HERO = (
+    '<path d="M18 11V6a2 2 0 0 0-4 0v5"/>'
+    '<path d="M14 10V4a2 2 0 0 0-4 0v6"/>'
+    '<path d="M10 10.5V6a2 2 0 0 0-4 0v8"/>'
+    '<path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/>'
+    '<path d="M2 5.5c1.8-1.4 3.8-2.2 5.8-2.4" stroke="#6B7280" stroke-width="1.4"/>'
+    '<path d="M1.2 9c2.1-1.6 4.4-2.5 6.8-2.6" stroke="#6B7280" stroke-width="1.4"/>'
+)
 
 
-def draw_status_hud(img, active_tool, brush_thickness, draw_color, zoom, fps, active_mode_label):
-    """Compact bottom-left status HUD pill."""
-    x1, y1, x2, y2 = HUD_RECT
-    blend_glass_panel(img, x1, y1, x2, y2, bg_color=COL_GLASS, alpha=0.82, radius=10)
-    ty = y2 - 13
-    cy = (y1 + y2) // 2
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    scale = 0.35
-    cv2.putText(img, active_tool.upper(), (x1 + 10, ty), font, scale, COL_ACCENT, 1, cv2.LINE_AA)
-    cv2.putText(img, f"SZ:{brush_thickness}", (x1 + 68, ty), font, scale, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-    cv2.circle(img, (x1 + 124, cy), 6, draw_color, -1, cv2.LINE_AA)
-    cv2.circle(img, (x1 + 124, cy), 6, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-    cv2.putText(img, f"{zoom:.1f}x", (x1 + 140, ty), font, scale, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-    cv2.putText(img, f"{int(fps):2d}FPS", (x1 + 182, ty), font, scale, COL_TEXT_MUTED, 1, cv2.LINE_AA)
-    mode_col = COL_ACCENT if active_mode_label == "Finger" else COL_GREEN
-    cv2.putText(img, f"Mode:{active_mode_label}", (x1 + 236, ty), font, scale, mode_col, 1, cv2.LINE_AA)
-
-
-def draw_help_overlay(img):
-    """Translucent help overlay card listing keyboard shortcuts and gestures."""
-    card = (80, 128, 560, 416)
-    blend_glass_panel(img, *card, bg_color=COL_GLASS, alpha=0.92, radius=14, border_color=COL_ACCENT)
-    draw_spaced_text(img, "CONTROLS & GESTURES", FRAME_W // 2, 158, cv2.FONT_HERSHEY_SIMPLEX, 0.54, COL_ACCENT, 1, spacing=2)
-    cv2.line(img, (card[0] + 24, 170), (card[2] - 24, 170), COL_BORDER, 1, cv2.LINE_AA)
-
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    left_lines = [
-        ("KEYBOARD SHORTCUTS", COL_TEXT_WHITE),
-        ("D / E / S / C : Draw / Erase / Spray / Crayon", COL_TEXT_MUTED),
-        ("B             : Cycle drawing color", COL_TEXT_MUTED),
-        ("+ / -         : Brush size up / down (2-40)", COL_TEXT_MUTED),
-        ("Z / X         : Zoom in / out", COL_TEXT_MUTED),
-        ("P             : Save PNG (in-window card)", COL_TEXT_MUTED),
-        ("3             : Export & open 3D viewer", COL_TEXT_MUTED),
-        ("M             : Toggle Mouse Mode", COL_TEXT_MUTED),
-        ("R             : Reset canvas & zoom", COL_TEXT_MUTED),
-        ("H             : Toggle this help overlay", COL_TEXT_MUTED),
-        ("Q / ESC       : Quit", COL_TEXT_MUTED),
-    ]
-    y = 194
-    for text, col in left_lines:
-        cv2.putText(img, text, (card[0] + 22, y), font, 0.34, col, 1, cv2.LINE_AA)
-        y += 19
-
-    right_x = card[0] + 278
-    right_lines = [
-        ("FINGER GESTURES", COL_TEXT_WHITE),
-        ("Index only     : Draw", COL_TEXT_MUTED),
-        ("Index + Middle : Select / Hover", COL_TEXT_MUTED),
-        ("Thumb+Idx pinch: Click UI", COL_TEXT_MUTED),
-        ("3 fingers up   : Pinch to Zoom", COL_TEXT_MUTED),
-        ("Open palm (5)  : Pause drawing", COL_TEXT_MUTED),
-        ("Fist           : Idle", COL_TEXT_MUTED),
-        ("", COL_TEXT_MUTED),
-        ("MOUSE MODE", COL_TEXT_WHITE),
-        ("Drag canvas    : Draw", COL_TEXT_MUTED),
-        ("Click pills    : Switch tools", COL_TEXT_MUTED),
-    ]
-    y = 194
-    for text, col in right_lines:
-        if text:
-            cv2.putText(img, text, (right_x, y), font, 0.34, col, 1, cv2.LINE_AA)
-        y += 19
-
-
-def draw_save_card_overlay(img, filename, preview_img):
-    """In-window rounded dark save card (never creates/destroys a second window)."""
-    blend_glass_panel(img, *SAVE_CARD_RECT, bg_color=COL_GLASS, alpha=0.95, radius=16, border_color=COL_BORDER)
-    cv2.line(img, (SAVE_CARD_RECT[0] + 30, SAVE_CARD_RECT[1] + 2), (SAVE_CARD_RECT[2] - 30, SAVE_CARD_RECT[1] + 2), COL_ACCENT, 2, cv2.LINE_AA)
-    draw_spaced_text(img, "IMAGE SAVED", FRAME_W // 2, 118, cv2.FONT_HERSHEY_SIMPLEX, 0.68, COL_ACCENT, 2, spacing=3)
-
-    short_name = os.path.basename(filename)
-    nw = cv2.getTextSize(short_name, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)[0][0]
-    cv2.putText(img, short_name, ((FRAME_W - nw) // 2, 142), cv2.FONT_HERSHEY_SIMPLEX, 0.42, COL_TEXT_MUTED, 1, cv2.LINE_AA)
-
-    thumb = cv2.resize(preview_img, (240, 150), interpolation=cv2.INTER_AREA)
-    tx1, ty1 = (FRAME_W - 240) // 2, 158
-    img[ty1:ty1 + 150, tx1:tx1 + 240] = thumb
-    draw_rounded_rect(img, (tx1, ty1), (tx1 + 240, ty1 + 150), COL_BORDER, radius=6, thickness=1)
-
-    draw_rounded_rect(img, SAVE_BTN_3D[:2], SAVE_BTN_3D[2:], COL_ACCENT, radius=10, thickness=-1)
-    l3 = "Convert to 3D (3)"
-    s3 = cv2.getTextSize(l3, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)[0]
-    cv2.putText(img, l3, ((SAVE_BTN_3D[0] + SAVE_BTN_3D[2] - s3[0]) // 2, (SAVE_BTN_3D[1] + SAVE_BTN_3D[3] + s3[1]) // 2),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, COL_TEXT_DARK, 1, cv2.LINE_AA)
-
-    draw_rounded_rect(img, SAVE_BTN_QUIT[:2], SAVE_BTN_QUIT[2:], COL_PILL_IDLE, radius=10, thickness=-1)
-    draw_rounded_rect(img, SAVE_BTN_QUIT[:2], SAVE_BTN_QUIT[2:], COL_BORDER, radius=10, thickness=1)
-    lq = "Quit (Q)"
-    sq = cv2.getTextSize(lq, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)[0]
-    cv2.putText(img, lq, ((SAVE_BTN_QUIT[0] + SAVE_BTN_QUIT[2] - sq[0]) // 2, (SAVE_BTN_QUIT[1] + SAVE_BTN_QUIT[3] + sq[1]) // 2),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, COL_TEXT_WHITE, 1, cv2.LINE_AA)
-
-    hint = "Press C to continue drawing"
-    hw = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.33, 1)[0][0]
-    cv2.putText(img, hint, ((FRAME_W - hw) // 2, 391), cv2.FONT_HERSHEY_SIMPLEX, 0.33, COL_TEXT_MUTED, 1, cv2.LINE_AA)
-
-
-def draw_hand_skeleton(img, lm_px, is_pinching=False, alpha=0.35):
-    """Draw translucent 21-landmark skeleton + highlighted thumb-index pinch zone."""
-    overlay = img.copy()
-    for a, b in HAND_CONNECTIONS:
-        if a < len(lm_px) and b < len(lm_px):
-            cv2.line(overlay, lm_px[a], lm_px[b], COL_SKELETON, 1, cv2.LINE_AA)
-    for idx, pt in enumerate(lm_px):
-        r = 3 if idx in (4, 8, 12, 16, 20) else 2
-        col = COL_ACCENT if idx in (4, 8) else COL_TEXT_WHITE
-        cv2.circle(overlay, pt, r, col, -1, cv2.LINE_AA)
-    cv2.addWeighted(overlay, alpha, img, 1.0 - alpha, 0, img)
-
-    # Pinch zone highlight between thumb tip (4) and index tip (8)
-    thumb_pt, index_pt = lm_px[4], lm_px[8]
-    line_col = COL_ACCENT if is_pinching else COL_TEXT_MUTED
-    cv2.line(img, thumb_pt, index_pt, line_col, 2 if is_pinching else 1, cv2.LINE_AA)
-    cv2.circle(img, thumb_pt, 5, COL_ACCENT if is_pinching else COL_TEXT_WHITE, -1, cv2.LINE_AA)
-    if is_pinching:
-        mid = ((thumb_pt[0] + index_pt[0]) // 2, (thumb_pt[1] + index_pt[1]) // 2)
-        cv2.circle(img, mid, 12, COL_ACCENT, 2, cv2.LINE_AA)
+def hex_to_bgr(hex_color):
+    c = QColor(hex_color)
+    return (c.blue(), c.green(), c.red())
 
 
 # ---------------------------------------------------------------------------
@@ -543,7 +222,6 @@ class OneEuro1D:
 
 
 class CursorSmoother:
-    """One-Euro filter blended with a 5-point weighted moving average."""
     def __init__(self, history_len=5, ema_alpha=0.25):
         self.fx = OneEuro1D(min_cutoff=1.2, beta=0.03, d_cutoff=1.0)
         self.fy = OneEuro1D(min_cutoff=1.2, beta=0.03, d_cutoff=1.0)
@@ -581,7 +259,7 @@ class CursorSmoother:
 
 
 # ---------------------------------------------------------------------------
-# Multi-Finger Vector Gesture Detection (MCP->PIP vs PIP->TIP angle < 45 deg)
+# Multi-Finger Vector Gesture Detection
 # ---------------------------------------------------------------------------
 def _dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
@@ -600,24 +278,21 @@ def _segment_angle_deg(p1, p2, p3):
 
 
 def detect_fingers(lm_px):
-    """
-    Detect (thumb, index, middle, ring, pinky) extension using vector angle
-    between MCP->PIP and PIP->TIP (< 45 deg) and tip-above-pip check.
-    """
+    """Detect (thumb, index, middle, ring, pinky) using MCP->PIP vs PIP->TIP < 45 deg."""
     def finger_up(mcp_i, pip_i, tip_i):
         ang = _segment_angle_deg(lm_px[mcp_i], lm_px[pip_i], lm_px[tip_i])
         return ang < 45.0 and lm_px[tip_i][1] < lm_px[pip_i][1]
 
-    # Thumb: vector angle between MCP(2)->IP(3) and IP(3)->TIP(4) + away from pinky MCP(17)
     thumb_ang = _segment_angle_deg(lm_px[2], lm_px[3], lm_px[4])
     thumb_away = _dist(lm_px[17], lm_px[4]) > _dist(lm_px[17], lm_px[2]) * 1.15
     thumb_up = thumb_ang < 45.0 and thumb_away
-
-    index_up = finger_up(5, 6, 8)
-    middle_up = finger_up(9, 10, 12)
-    ring_up = finger_up(13, 14, 16)
-    pinky_up = finger_up(17, 18, 20)
-    return thumb_up, index_up, middle_up, ring_up, pinky_up
+    return (
+        thumb_up,
+        finger_up(5, 6, 8),
+        finger_up(9, 10, 12),
+        finger_up(13, 14, 16),
+        finger_up(17, 18, 20),
+    )
 
 
 def classify_gesture(lm_px):
@@ -626,29 +301,22 @@ def classify_gesture(lm_px):
     palm_scale = max(40.0, _dist(lm_px[5], lm_px[17]))
     pinch_dist = _dist(lm_px[4], lm_px[8]) * (80.0 / palm_scale)
 
-    # Open palm (all 5 fingers up) -> PAUSE
     if thumb_up and index_up and middle_up and ring_up and pinky_up:
         return "PAUSE", pinch_dist
-    # Fist (all fingers down) -> IDLE
     if not (thumb_up or index_up or middle_up or ring_up or pinky_up):
         return "IDLE", pinch_dist
-    # Index + middle + ring up -> ZOOM
     if index_up and middle_up and ring_up and not pinky_up:
         return "ZOOM", pinch_dist
-    # Index + middle up -> SELECT (hover toolbar; pinch to click)
     if index_up and middle_up and not ring_up and not pinky_up:
         return "SELECT", pinch_dist
-    # Keep SELECT active during pinch even if index bends slightly
     if middle_up and not ring_up and not pinky_up and pinch_dist < PINCH_CLICK_PX:
         return "SELECT", pinch_dist
-    # Index up only -> DRAW
     if index_up and not middle_up and not ring_up and not pinky_up:
         return "DRAW", pinch_dist
     return "IDLE", pinch_dist
 
 
 class GestureDebouncer:
-    """Requires N consecutive frames of a candidate state before switching."""
     def __init__(self, required_frames=GESTURE_DEBOUNCE_FRAMES):
         self.required_frames = required_frames
         self.current = "IDLE"
@@ -672,22 +340,8 @@ class GestureDebouncer:
 
 
 # ---------------------------------------------------------------------------
-# Zoom, Save & 3D Export Pipeline (viewer.html / points.json unchanged)
+# 3D Export Pipeline (viewer.html / points.json unchanged)
 # ---------------------------------------------------------------------------
-def get_zoom_view(layer, zoom_value):
-    h, w = layer.shape[:2]
-    new_w = max(1, int(w / zoom_value))
-    new_h = max(1, int(h / zoom_value))
-    cx, cy = w // 2, h // 2
-    x_start = max(0, cx - new_w // 2)
-    y_start = max(0, cy - new_h // 2)
-    x_end = min(w, x_start + new_w)
-    y_end = min(h, y_start + new_h)
-    cropped = layer[y_start:y_end, x_start:x_end]
-    zoomed = cv2.resize(cropped, (w, h), interpolation=cv2.INTER_LINEAR)
-    return zoomed, x_start, y_start, new_w, new_h
-
-
 def start_http_server():
     global _http_server
     if _http_server is not None:
@@ -698,9 +352,9 @@ def start_http_server():
     print(f"Serving 3D viewer at http://localhost:{HTTP_PORT}/")
 
 
-def extract_contour_points(image):
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    _, thresh = cv2.threshold(gray, 10, 255, cv2.THRESH_BINARY)
+def extract_contour_points(image_bgra):
+    alpha = image_bgra[:, :, 3]
+    _, thresh = cv2.threshold(alpha, 10, 255, cv2.THRESH_BINARY)
     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         print("No visible drawing found.")
@@ -731,510 +385,1270 @@ def open_3d_viewer():
     webbrowser.open(f"http://localhost:{HTTP_PORT}/viewer.html")
 
 
-def is_window_minimized(win_name):
-    """Best-effort check for minimized/collapsed OpenCV HighGUI windows on Windows."""
-    try:
-        rect = cv2.getWindowImageRect(win_name)
-        if rect[2] <= 0 or rect[3] <= 0:
-            return True
-        if rect[0] <= -30000 or rect[1] <= -30000:
-            return True
-    except Exception:
-        return False
-    return False
-
-
 # ---------------------------------------------------------------------------
-# Main Application
+# Background Camera + MediaPipe Worker Thread (Never Freezes UI!)
 # ---------------------------------------------------------------------------
-def main():
-    if not os.path.exists(MODEL_PATH):
-        print(f"Error: hand_landmarker.task not found at {MODEL_PATH}")
-        sys.exit(1)
+class HandCameraWorker(QThread):
+    frame_ready = pyqtSignal(object, object, float)   # (bgr_cam_preview, lm_norm_or_None, fps)
+    camera_status = pyqtSignal(bool, str)
 
-    try:
-        base_options = mp_python.BaseOptions(model_asset_path=MODEL_PATH)
-        options = mp_vision.HandLandmarkerOptions(
-            base_options=base_options,
-            running_mode=mp_vision.RunningMode.VIDEO,
-            num_hands=1,
-            min_hand_detection_confidence=0.6,
-            min_hand_presence_confidence=0.6,
-            min_tracking_confidence=0.6,
-        )
-        hands = mp_vision.HandLandmarker.create_from_options(options)
-    except Exception as exc:
-        print("MediaPipe failed to load (Windows Smart App Control?). Run: pip install mediapipe==0.10.21")
-        print(f"Details: {exc}")
-        sys.exit(1)
+    def __init__(self, model_path, parent=None):
+        super().__init__(parent)
+        self.model_path = model_path
+        self._running = True
+        self._paused = False
+        self._last_ts_ms = 0
 
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        print("Error: Could not open webcam (VideoCapture(0)). Check camera permissions or close other apps using it.")
-        hands.close()
-        sys.exit(1)
+    def set_paused(self, paused: bool):
+        self._paused = paused
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+    def stop(self):
+        self._running = False
+        self.wait(1500)
 
-    # Create fixed resizable window ONCE at startup (prevents freeze on resize/minimize)
-    cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WIN_NAME, WIN_INIT_W, WIN_INIT_H)
-
-    # Mouse state populated by OpenCV callback and consumed on main loop thread
-    mouse = {
-        "x": FRAME_W // 2,
-        "y": FRAME_H // 2,
-        "down": False,
-        "clicked": False,
-        "click_x": 0,
-        "click_y": 0,
-        "dragging_slider": False,
-        "moved": False,
-    }
-
-    def mouse_callback(event, mx, my, _flags, _param):
-        mx = max(0, min(FRAME_W - 1, mx))
-        my = max(0, min(FRAME_H - 1, my))
-        mouse["x"] = mx
-        mouse["y"] = my
-        mouse["moved"] = True
-        if event == cv2.EVENT_LBUTTONDOWN:
-            mouse["down"] = True
-            mouse["clicked"] = True
-            mouse["click_x"] = mx
-            mouse["click_y"] = my
-        elif event == cv2.EVENT_LBUTTONUP:
-            mouse["down"] = False
-            mouse["dragging_slider"] = False
-
-    cv2.setMouseCallback(WIN_NAME, mouse_callback)
-
-    drawing_layer = np.zeros((FRAME_H, FRAME_W, 3), np.uint8)
-    vignette_mask = build_vignette_mask(FRAME_W, FRAME_H, strength=0.36)
-    vignette_bg = np.full((FRAME_H, FRAME_W, 3), COL_BG_SLATE, dtype=np.float32)
-
-    smoother = CursorSmoother(history_len=5, ema_alpha=0.25)
-    debouncer = GestureDebouncer(required_frames=GESTURE_DEBOUNCE_FRAMES)
-
-    tool = "draw"
-    color_idx = 0
-    draw_color = PALETTE_COLORS[color_idx]
-    brush_thickness = 8
-    eraser_thickness = 34
-    xp, yp = 0, 0
-    mxp, myp = 0, 0
-    save_count = 0
-    zoom = 1.0
-    zoom_min, zoom_max = 0.6, 2.5
-    prev_zoom_dist = 0.0
-    show_size_slider = False
-    show_help = False
-    mouse_mode = True
-    pinch_latched = False
-    last_ts_ms = 0
-
-    # Temporal landmark persistence
-    last_lm_px = None
-    missing_frames = 0
-
-    # In-window Save Card state
-    save_modal = {"active": False, "filename": "", "preview": None}
-
-    prev_tick = cv2.getTickCount()
-    tick_freq = cv2.getTickFrequency()
-    fps = 0.0
-    first_frame_shown = False
-    last_frame = np.full((FRAME_H, FRAME_W, 3), COL_BG_SLATE, np.uint8)
-    running = True
-
-    def composite_drawing(base, layer):
-        """Overlay non-zero drawing pixels cleanly without tinting the camera feed."""
-        mask = np.any(layer > 0, axis=2)
-        base[mask] = layer[mask]
-
-    def apply_stroke(target_x, target_y, prev_x, prev_y):
-        """Draw with current tool onto drawing_layer; returns updated (prev_x, prev_y)."""
-        if tool == "draw":
-            if prev_x == 0 and prev_y == 0:
-                prev_x, prev_y = target_x, target_y
-            steps = max(1, int(math.hypot(target_x - prev_x, target_y - prev_y) / 3))
-            radius = max(1, brush_thickness // 2)
-            for i in range(steps + 1):
-                xi = int(prev_x + (target_x - prev_x) * i / steps)
-                yi = int(prev_y + (target_y - prev_y) * i / steps)
-                cv2.circle(drawing_layer, (xi, yi), radius, draw_color, -1, cv2.LINE_AA)
-            return target_x, target_y
-        elif tool == "eraser":
-            if prev_x == 0 and prev_y == 0:
-                prev_x, prev_y = target_x, target_y
-            cv2.line(drawing_layer, (prev_x, prev_y), (target_x, target_y), (0, 0, 0), eraser_thickness)
-            return target_x, target_y
-        elif tool == "spray":
-            for _ in range(28):
-                ox = random.randint(-brush_thickness, brush_thickness)
-                oy = random.randint(-brush_thickness, brush_thickness)
-                if ox * ox + oy * oy <= brush_thickness * brush_thickness:
-                    sx, sy = target_x + ox, target_y + oy
-                    if 0 <= sx < FRAME_W and 0 <= sy < FRAME_H:
-                        cv2.circle(drawing_layer, (sx, sy), 1, draw_color, -1)
-            return 0, 0
-        elif tool == "crayon":
-            if prev_x == 0 and prev_y == 0:
-                prev_x, prev_y = target_x, target_y
-            stroke_w = max(1, brush_thickness // 3)
-            for _ in range(5):
-                jx1 = prev_x + random.randint(-3, 3)
-                jy1 = prev_y + random.randint(-3, 3)
-                jx2 = target_x + random.randint(-3, 3)
-                jy2 = target_y + random.randint(-3, 3)
-                cv2.line(drawing_layer, (jx1, jy1), (jx2, jy2), draw_color, stroke_w, cv2.LINE_AA)
-            return target_x, target_y
-        return 0, 0
-
-    def trigger_save():
-        nonlocal save_count, show_size_slider, show_help
-        filename = os.path.join(BASE_DIR, f"aircanvas_{save_count}.png")
-        save_img = np.full((FRAME_H, FRAME_W, 3), COL_BG_SLATE, np.uint8)
-        composite_drawing(save_img, drawing_layer)
-        cv2.imwrite(filename, save_img)
-        print(f"Saved: {filename}")
-        save_count += 1
-        show_size_slider = False
-        show_help = False
-        save_modal["active"] = True
-        save_modal["filename"] = filename
-        save_modal["preview"] = save_img
-
-    def set_slider_from_x(x_val):
-        nonlocal brush_thickness
-        brush_thickness = int(
-            np.clip(
-                np.interp(x_val, [SLIDER_TRACK_X1, SLIDER_TRACK_X2], [BRUSH_MIN, BRUSH_MAX]),
-                BRUSH_MIN,
-                BRUSH_MAX,
-            )
-        )
-
-    def handle_toolbar_action(action_id):
-        nonlocal tool, show_size_slider
-        if action_id == "save":
-            trigger_save()
-        elif action_id == "size":
-            show_size_slider = not show_size_slider
-        elif action_id == "color":
-            show_size_slider = False
-        else:
-            tool = action_id
-            show_size_slider = False
-
-    try:
-        while running:
-            iter_start = time.perf_counter()
+    def run(self):
+        hands = None
+        cap = None
+        try:
+            if not os.path.exists(self.model_path):
+                self.camera_status.emit(False, "hand_landmarker.task missing")
+                return
             try:
-                # Check if user closed the window
-                if first_frame_shown:
-                    if cv2.getWindowProperty(WIN_NAME, cv2.WND_PROP_VISIBLE) < 1:
-                        break
-                    # Skip heavy work while minimized, keep Windows event loop alive
-                    if is_window_minimized(WIN_NAME):
-                        key = cv2.waitKey(1) & 0xFF
-                        if key in (ord("q"), ord("Q"), 27):
-                            break
-                        time.sleep(MIN_FRAME_DT)
-                        continue
+                base_options = mp_python.BaseOptions(model_asset_path=self.model_path)
+                options = mp_vision.HandLandmarkerOptions(
+                    base_options=base_options,
+                    running_mode=mp_vision.RunningMode.VIDEO,
+                    num_hands=1,
+                    min_hand_detection_confidence=0.6,
+                    min_hand_presence_confidence=0.6,
+                    min_tracking_confidence=0.6,
+                )
+                hands = mp_vision.HandLandmarker.create_from_options(options)
+            except Exception as exc:
+                self.camera_status.emit(False, "MediaPipe blocked — pip install mediapipe==0.10.21")
+                print(f"MediaPipe failed to load (Windows Smart App Control?). Run: pip install mediapipe==0.10.21\n{exc}")
+                return
 
-                success, frame = cap.read()
-                if success and frame is not None:
-                    last_frame = cv2.resize(cv2.flip(frame, 1), (FRAME_W, FRAME_H))
-                # Do not break on failed read; keep pumping waitKey(1)
-                img = last_frame.copy()
+            cap = cv2.VideoCapture(0)
+            if not cap.isOpened():
+                self.camera_status.emit(False, "Camera Not Connected")
+                return
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAM_W)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAM_H)
+            self.camera_status.emit(True, "Camera Connected")
 
-                # FPS via cv2.getTickCount
+            prev_tick = cv2.getTickCount()
+            tick_freq = cv2.getTickFrequency()
+            fps = 0.0
+
+            while self._running:
+                t0 = time.perf_counter()
+                if self._paused:
+                    time.sleep(0.05)
+                    continue
+
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    time.sleep(0.03)
+                    continue
+
+                frame = cv2.flip(frame, 1)
+                frame = cv2.resize(frame, (CAM_W, CAM_H))
+
+                img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
+                ts_ms = int(time.time() * 1000)
+                if ts_ms <= self._last_ts_ms:
+                    ts_ms = self._last_ts_ms + 1
+                self._last_ts_ms = ts_ms
+
+                lm_norm = None
+                try:
+                    res = hands.detect_for_video(mp_image, ts_ms)
+                    if res.hand_landmarks:
+                        lm_norm = [(lm.x, lm.y) for lm in res.hand_landmarks[0]]
+                except Exception as exc:
+                    print(f"[Tracking warning] {exc}")
+
                 cur_tick = cv2.getTickCount()
                 dt = (cur_tick - prev_tick) / tick_freq
                 prev_tick = cur_tick
                 if dt > 0:
-                    inst_fps = 1.0 / dt
-                    fps = inst_fps if fps == 0.0 else (0.85 * fps + 0.15 * inst_fps)
+                    inst = 1.0 / dt
+                    fps = inst if fps == 0.0 else (0.85 * fps + 0.15 * inst)
 
-                # Run MediaPipe VIDEO detection only on new valid frames and not in save modal
-                lm_px = None
-                hand_detected_fresh = False
-                if success and not save_modal["active"]:
-                    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=img_rgb)
-                    ts_ms = int(time.time() * 1000)
-                    if ts_ms <= last_ts_ms:
-                        ts_ms = last_ts_ms + 1
-                    last_ts_ms = ts_ms
-                    detection_result = hands.detect_for_video(mp_image, ts_ms)
-                    if detection_result.hand_landmarks:
-                        hand_landmarks = detection_result.hand_landmarks[0]
-                        lm_px = [(int(round(lm.x * FRAME_W)), int(round(lm.y * FRAME_H))) for lm in hand_landmarks]
-                        last_lm_px = lm_px
-                        missing_frames = 0
-                        hand_detected_fresh = True
-                    else:
-                        missing_frames += 1
-                        if last_lm_px is not None and missing_frames <= MAX_LANDMARK_PERSIST_FRAMES:
-                            lm_px = last_lm_px
-                        else:
-                            last_lm_px = None
-                            smoother.reset()
-                            debouncer.update("IDLE")
-                elif last_lm_px is not None and missing_frames <= MAX_LANDMARK_PERSIST_FRAMES and not save_modal["active"]:
-                    lm_px = last_lm_px
+                self.frame_ready.emit(frame, lm_norm, fps)
 
-                zoomed_layer, crop_x, crop_y, crop_w, crop_h = get_zoom_view(drawing_layer, zoom)
+                elapsed = time.perf_counter() - t0
+                rem = MIN_FRAME_DT - elapsed
+                if rem > 0:
+                    time.sleep(rem)
+        finally:
+            if cap is not None:
+                cap.release()
+            if hands is not None:
+                hands.close()
 
-                # Subtle dark slate vignette around edges (center face stays natural)
-                img_display = (
-                    img.astype(np.float32) * (1.0 - vignette_mask) + vignette_bg * vignette_mask
-                ).astype(np.uint8)
-                composite_drawing(img_display, zoomed_layer)
 
-                hover_tool = None
-                hover_swatch_idx = None
-                cursor_pt = None
-                is_pinch_active = False
-                active_mode_label = "Mouse" if (mouse_mode or not hand_detected_fresh) else "Finger"
+# ---------------------------------------------------------------------------
+# Color Swatch Circular Button
+# ---------------------------------------------------------------------------
+class ColorSwatch(QPushButton):
+    def __init__(self, hex_color, name="", parent=None):
+        super().__init__(parent)
+        self.hex_color = hex_color
+        self.selected = False
+        self.setFixedSize(38, 38)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(name or hex_color)
+        self.setFlat(True)
 
-                # Consume single-click edge from mouse callback
-                m_clicked = mouse["clicked"]
-                mouse["clicked"] = False
-                mx, my = mouse["x"], mouse["y"]
-                mcx, mcy = mouse["click_x"], mouse["click_y"]
+    def set_selected(self, selected: bool):
+        self.selected = selected
+        self.update()
 
-                if save_modal["active"]:
-                    if m_clicked:
-                        if _in_rect(mcx, mcy, SAVE_BTN_3D):
-                            save_modal["active"] = False
-                            contour_points = extract_contour_points(drawing_layer)
-                            if contour_points is not None and export_points_to_json(contour_points):
-                                open_3d_viewer()
-                        elif _in_rect(mcx, mcy, SAVE_BTN_QUIT):
-                            running = False
-                else:
-                    # Mouse hover & click handling (never blocked by missing hand)
-                    m_hover_pill = hit_test_pills(mx, my)
-                    m_hover_swatch = hit_test_swatches(mx, my)
-                    if m_hover_pill is not None:
-                        hover_tool = m_hover_pill
-                    if m_hover_swatch is not None:
-                        hover_swatch_idx = m_hover_swatch[0]
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        if self.selected:
+            p.setPen(QPen(QColor("#2563EB"), 2.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), 17.0, 17.0)
+        p.setPen(QPen(QColor("#E5E7EB"), 1.0))
+        p.setBrush(QColor(self.hex_color))
+        p.drawEllipse(QPointF(cx, cy), 13.0 if self.selected else 14.0, 13.0 if self.selected else 14.0)
 
-                    m_in_slider = (
-                        show_size_slider
-                        and SLIDER_X1 <= mx <= SLIDER_X2
-                        and SLIDER_Y1 <= my <= SLIDER_Y2
-                    )
-                    m_over_ui = (
-                        (TOOLBAR_X <= mx <= TOOLBAR_X + TOOLBAR_W and TOOLBAR_Y <= my <= TOOLBAR_Y + TOOLBAR_H)
-                        or (my >= HUD_RECT[1] - 4)
-                        or (my <= 44)
-                        or m_in_slider
-                        or (show_help and 80 <= mx <= 560 and 128 <= my <= 416)
-                    )
 
-                    if m_clicked:
-                        if _in_rect(mcx, mcy, HELP_BADGE_RECT):
-                            show_help = not show_help
-                        elif _in_rect(mcx, mcy, MOUSE_BADGE_RECT):
-                            mouse_mode = not mouse_mode
-                        elif m_hover_pill is not None:
-                            handle_toolbar_action(m_hover_pill)
-                        elif m_hover_swatch is not None:
-                            color_idx = m_hover_swatch[0]
-                            draw_color = m_hover_swatch[1]
-                            if tool == "eraser":
-                                tool = "draw"
-                        elif m_in_slider:
-                            mouse["dragging_slider"] = True
-                            set_slider_from_x(mx)
+# ---------------------------------------------------------------------------
+# Left Tool Rail Button (Icon + Label Stacked)
+# ---------------------------------------------------------------------------
+class RailToolButton(QPushButton):
+    def __init__(self, tool_id, label, svg_body, parent=None):
+        super().__init__(parent)
+        self.tool_id = tool_id
+        self.label_text = label
+        self.svg_body = svg_body
+        self.setCheckable(True)
+        self.setFixedSize(74, 62)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName("railBtn")
 
-                    if mouse["down"] and mouse["dragging_slider"] and show_size_slider:
-                        set_slider_from_x(mx)
-                        mxp, myp = 0, 0
-                    elif (mouse_mode or not hand_detected_fresh) and mouse["down"] and not m_over_ui:
-                        canvas_mx = int(crop_x + (mx / FRAME_W) * crop_w)
-                        canvas_my = int(crop_y + (my / FRAME_H) * crop_h)
-                        mxp, myp = apply_stroke(canvas_mx, canvas_my, mxp, myp)
-                        active_mode_label = "Mouse"
-                    else:
-                        mxp, myp = 0, 0
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        active = self.isChecked()
+        hovered = self.underMouse()
 
-                    # Hand tracking handling (works in parallel with mouse)
-                    if lm_px is not None:
-                        raw_state, pinch_dist = classify_gesture(lm_px)
-                        gesture_state = debouncer.update(raw_state)
-                        is_pinch_active = pinch_dist < PINCH_CLICK_PX
-                        if pinch_dist > PINCH_RELEASE_PX:
-                            pinch_latched = False
+        rect = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        if active:
+            p.setBrush(QColor("#DBEAFE"))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(rect, 11, 11)
+        elif hovered:
+            p.setBrush(QColor("#F1F5F9"))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(rect, 11, 11)
 
-                        draw_hand_skeleton(img_display, lm_px, is_pinching=is_pinch_active, alpha=0.35)
+        fg = "#1E3A8A" if active else "#111827"
+        body = self.svg_body.format(c=fg) if "{c}" in self.svg_body else self.svg_body
+        pm = _svg_pixmap(body, size=24, color=fg)
+        p.drawPixmap(int((self.width() - 24) / 2), 9, pm)
 
-                        x1, y1 = smoother.update(lm_px[8][0], lm_px[8][1], time.monotonic())
-                        cursor_pt = (x1, y1)
-                        canvas_x = int(crop_x + (x1 / FRAME_W) * crop_w)
-                        canvas_y = int(crop_y + (y1 / FRAME_H) * crop_h)
+        font = QFont("Segoe UI", 9)
+        font.setWeight(QFont.Weight.DemiBold if active else QFont.Weight.Medium)
+        p.setFont(font)
+        p.setPen(QColor(fg))
+        p.drawText(QRectF(0, 36, self.width(), 22), Qt.AlignmentFlag.AlignCenter, self.label_text)
 
-                        f_hover_pill = hit_test_pills(x1, y1)
-                        f_swatch_hit = hit_test_swatches(x1, y1)
-                        if f_hover_pill is not None:
-                            hover_tool = f_hover_pill
-                        if f_swatch_hit is not None:
-                            hover_swatch_idx = f_swatch_hit[0]
 
-                        f_in_slider = (
-                            show_size_slider
-                            and SLIDER_X1 <= x1 <= SLIDER_X2
-                            and SLIDER_Y1 <= y1 <= SLIDER_Y2
-                        )
+# ---------------------------------------------------------------------------
+# Center Drawing Canvas Widget (Clean White/Dark Card + PiP Camera)
+# ---------------------------------------------------------------------------
+class CanvasWidget(QWidget):
+    request_text_input = pyqtSignal(int, int)
 
-                        if gesture_state == "ZOOM":
-                            xp, yp = 0, 0
-                            if prev_zoom_dist > 0:
-                                delta = pinch_dist - prev_zoom_dist
-                                if abs(delta) > 3.5:
-                                    zoom = max(zoom_min, min(zoom_max, zoom + delta * 0.003))
-                            prev_zoom_dist = pinch_dist
-                            active_mode_label = "Finger"
-                        else:
-                            prev_zoom_dist = 0.0
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(520, 400)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
 
-                        if gesture_state == "SELECT":
-                            xp, yp = 0, 0
-                            active_mode_label = "Finger"
-                            if is_pinch_active and not pinch_latched:
-                                pinch_latched = True
-                                if f_hover_pill is not None:
-                                    handle_toolbar_action(f_hover_pill)
-                                elif f_swatch_hit is not None:
-                                    color_idx = f_swatch_hit[0]
-                                    draw_color = f_swatch_hit[1]
-                                    if tool == "eraser":
-                                        tool = "draw"
-                                elif f_in_slider:
-                                    set_slider_from_x(x1)
-                        elif gesture_state == "DRAW":
-                            active_mode_label = "Finger"
-                            if f_in_slider:
-                                xp, yp = 0, 0
-                                set_slider_from_x(x1)
-                            else:
-                                f_over_ui = (
-                                    (TOOLBAR_X <= x1 <= TOOLBAR_X + TOOLBAR_W and TOOLBAR_Y <= y1 <= TOOLBAR_Y + TOOLBAR_H)
-                                    or (y1 >= HUD_RECT[1] - 4)
-                                    or (y1 <= 44)
-                                    or (show_help and 80 <= x1 <= 560 and 128 <= y1 <= 416)
-                                )
-                                if not f_over_ui:
-                                    xp, yp = apply_stroke(canvas_x, canvas_y, xp, yp)
-                                else:
-                                    xp, yp = 0, 0
-                        else:
-                            # PAUSE / IDLE
-                            xp, yp = 0, 0
-                    else:
-                        xp, yp = 0, 0
-                        prev_zoom_dist = 0.0
-                        pinch_latched = False
+        # Transparent BGRA drawing layer (allows crisp compositing & undo/redo)
+        self.layer = np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)
+        self.undo_stack = collections.deque(maxlen=MAX_UNDO)
+        self.redo_stack = collections.deque(maxlen=MAX_UNDO)
 
-                # Render UI widgets
-                draw_top_bar(img_display, mouse_mode, show_help)
-                draw_toolbar(img_display, tool, hover_tool, show_size_slider)
-                if show_size_slider and not save_modal["active"]:
-                    draw_size_slider(img_display, brush_thickness)
-                if show_help and not save_modal["active"]:
-                    draw_help_overlay(img_display)
-                draw_status_hud(img_display, tool, brush_thickness, draw_color, zoom, fps, active_mode_label)
-                draw_color_swatches(img_display, draw_color, hover_swatch_idx)
+        self.bg_mode = "White"   # "White" or "Dark"
+        self.show_grid = False
+        self.tool = "draw"       # select, draw, shape, text, eraser, spray, crayon
+        self.shape_kind = "rect" # rect, circle, line
+        self.color_hex = "#2563EB"
+        self.brush_size = 5
+        self.zoom = 1.0
+        self.mouse_mode = True
+        self.drawing_enabled = False
+        self.has_drawn = False
 
-                if save_modal["active"] and save_modal["preview"] is not None:
-                    draw_save_card_overlay(img_display, save_modal["filename"], save_modal["preview"])
+        # Camera preview & hand skeleton
+        self.cam_frame_bgr = None
+        self.lm_norm = None
+        self.hand_active = False
+        self.cursor_canvas = None   # (cx, cy) in canvas coords
+        self.thumb_canvas = None
+        self.is_pinching = False
+        self.gesture_state = "IDLE"
 
-                # Finger cursor ring (index tip)
-                if cursor_pt is not None and not save_modal["active"]:
-                    cx, cy = cursor_pt
-                    ring_r = min(46, brush_thickness + 6)
-                    ring_col = COL_ACCENT if is_pinch_active else draw_color
-                    cv2.circle(img_display, (cx, cy), ring_r, ring_col, 2, cv2.LINE_AA)
-                    cv2.circle(img_display, (cx, cy), 3, COL_TEXT_WHITE, -1, cv2.LINE_AA)
+        # Stroke tracking
+        self.prev_f = None
+        self.prev_m = None
+        self.shape_start = None
+        self.shape_preview_end = None
+        self.mouse_down = False
+        self.hand_hero_pm = _svg_pixmap(SVG_HAND_HERO, size=92, color="#111827")
+        self.hand_hero_pm_dark = _svg_pixmap(SVG_HAND_HERO, size=92, color="#E2E8F0")
 
-                cv2.imshow(WIN_NAME, img_display)
-                first_frame_shown = True
+    def push_undo(self):
+        self.undo_stack.append(self.layer.copy())
+        self.redo_stack.clear()
 
-                # ALWAYS call waitKey(1) to pump Windows message queue
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), ord("Q"), 27):
-                    break
-                elif save_modal["active"]:
-                    if key == ord("3"):
-                        save_modal["active"] = False
-                        contour_points = extract_contour_points(drawing_layer)
-                        if contour_points is not None and export_points_to_json(contour_points):
-                            open_3d_viewer()
-                    elif key in (ord("c"), ord("C")):
-                        save_modal["active"] = False
-                elif key in (ord("d"), ord("D")):
-                    tool = "draw"
-                    show_size_slider = False
-                elif key in (ord("e"), ord("E")):
-                    tool = "eraser"
-                    show_size_slider = False
-                elif key in (ord("s"), ord("S")):
-                    tool = "spray"
-                    show_size_slider = False
-                elif key in (ord("c"), ord("C")):
-                    tool = "crayon"
-                    show_size_slider = False
-                elif key in (ord("b"), ord("B")):
-                    color_idx = (color_idx + 1) % len(PALETTE_COLORS)
-                    draw_color = PALETTE_COLORS[color_idx]
-                    if tool == "eraser":
-                        tool = "draw"
-                elif key in (ord("+"), ord("=")):
-                    brush_thickness = min(BRUSH_MAX, brush_thickness + 2)
-                elif key in (ord("-"), ord("_")):
-                    brush_thickness = max(BRUSH_MIN, brush_thickness - 2)
-                elif key in (ord("z"), ord("Z")):
-                    zoom = min(zoom_max, round(zoom + 0.1, 2))
-                elif key in (ord("x"), ord("X")):
-                    zoom = max(zoom_min, round(zoom - 0.1, 2))
-                elif key in (ord("p"), ord("P")):
-                    trigger_save()
-                elif key in (ord("h"), ord("H")):
-                    show_help = not show_help
-                elif key in (ord("m"), ord("M")):
-                    mouse_mode = not mouse_mode
-                    print(f"Mouse mode: {'ON' if mouse_mode else 'OFF'}")
-                elif key in (ord("r"), ord("R")):
-                    drawing_layer[:] = 0
-                    xp = yp = mxp = myp = 0
-                    zoom = 1.0
-                    tool = "draw"
-                    show_size_slider = False
-                    print("Canvas reset.")
-                elif key == ord("3"):
-                    contour_points = extract_contour_points(drawing_layer)
-                    if contour_points is not None and export_points_to_json(contour_points):
-                        open_3d_viewer()
-            except Exception as loop_exc:
-                print(f"[Loop error] {loop_exc}")
-                cv2.waitKey(1)
+    def undo(self):
+        if not self.undo_stack:
+            return False
+        self.redo_stack.append(self.layer.copy())
+        self.layer = self.undo_stack.pop()
+        self.has_drawn = bool(np.any(self.layer[:, :, 3] > 0))
+        self.update()
+        return True
 
-            # Frame-rate cap (~30 FPS) to avoid pegging CPU
-            elapsed = time.perf_counter() - iter_start
-            remaining = MIN_FRAME_DT - elapsed
-            if remaining > 0:
-                time.sleep(remaining)
-    finally:
-        cap.release()
-        hands.close()
-        cv2.destroyAllWindows()
+    def redo(self):
+        if not self.redo_stack:
+            return False
+        self.undo_stack.append(self.layer.copy())
+        self.layer = self.redo_stack.pop()
+        self.has_drawn = bool(np.any(self.layer[:, :, 3] > 0))
+        self.update()
+        return True
+
+    def clear_canvas(self):
+        self.push_undo()
+        self.layer[:] = 0
+        self.has_drawn = False
+        self.update()
+
+    def _canvas_rect_in_widget(self):
+        pad = 2
+        return QRectF(pad, pad, max(10, self.width() - 2 * pad), max(10, self.height() - 2 * pad))
+
+    def _widget_to_canvas(self, wx, wy):
+        r = self._canvas_rect_in_widget()
+        nx = max(0.0, min(1.0, (wx - r.x()) / max(1.0, r.width())))
+        ny = max(0.0, min(1.0, (wy - r.y()) / max(1.0, r.height())))
+        # Map through current zoom centered view
+        zw = CANVAS_W / self.zoom
+        zh = CANVAS_H / self.zoom
+        ox = (CANVAS_W - zw) / 2.0
+        oy = (CANVAS_H - zh) / 2.0
+        cx = int(round(max(0, min(CANVAS_W - 1, ox + nx * zw))))
+        cy = int(round(max(0, min(CANVAS_H - 1, oy + ny * zh))))
+        return cx, cy
+
+    def _color_bgra(self, alpha=255):
+        b, g, r = hex_to_bgr(self.color_hex)
+        return (b, g, r, alpha)
+
+    def apply_stroke(self, x, y, prev_pt, active_tool=None):
+        t = active_tool or self.tool
+        if t in ("select", "shape", "text"):
+            return None
+        if t == "eraser":
+            if prev_pt is None:
+                prev_pt = (x, y)
+            cv2.line(self.layer, prev_pt, (x, y), (0, 0, 0, 0), max(12, self.brush_size * 4))
+            self.update()
+            return (x, y)
+
+        col = self._color_bgra(255)
+        self.has_drawn = True
+        if t == "draw":
+            if prev_pt is None:
+                prev_pt = (x, y)
+            dist = math.hypot(x - prev_pt[0], y - prev_pt[1])
+            steps = max(1, int(dist / 2.5))
+            rad = max(1, self.brush_size // 2 + 1)
+            for i in range(steps + 1):
+                xi = int(prev_pt[0] + (x - prev_pt[0]) * i / steps)
+                yi = int(prev_pt[1] + (y - prev_pt[1]) * i / steps)
+                cv2.circle(self.layer, (xi, yi), rad, col, -1, cv2.LINE_AA)
+            self.update()
+            return (x, y)
+        elif t == "spray":
+            r = max(4, self.brush_size * 2)
+            for _ in range(30):
+                ox = random.randint(-r, r)
+                oy = random.randint(-r, r)
+                if ox * ox + oy * oy <= r * r:
+                    sx, sy = x + ox, y + oy
+                    if 0 <= sx < CANVAS_W and 0 <= sy < CANVAS_H:
+                        cv2.circle(self.layer, (sx, sy), 1, col, -1)
+            self.update()
+            return (x, y)
+        elif t == "crayon":
+            if prev_pt is None:
+                prev_pt = (x, y)
+            sw = max(1, self.brush_size // 2)
+            for _ in range(5):
+                jx1 = prev_pt[0] + random.randint(-3, 3)
+                jy1 = prev_pt[1] + random.randint(-3, 3)
+                jx2 = x + random.randint(-3, 3)
+                jy2 = y + random.randint(-3, 3)
+                cv2.line(self.layer, (jx1, jy1), (jx2, jy2), col, sw, cv2.LINE_AA)
+            self.update()
+            return (x, y)
+        return None
+
+    def draw_text_at(self, cx, cy, text):
+        if not text.strip():
+            return
+        self.push_undo()
+        self.has_drawn = True
+        font_scale = max(0.7, self.brush_size / 8.0)
+        thickness = max(2, int(round(font_scale * 2)))
+        cv2.putText(self.layer, text, (cx, cy), cv2.FONT_HERSHEY_SIMPLEX, font_scale, self._color_bgra(255), thickness, cv2.LINE_AA)
+        self.update()
+
+    def render_export_bgr(self):
+        bg_hex = "#FFFFFF" if self.bg_mode == "White" else "#0F172A"
+        bgr = hex_to_bgr(bg_hex)
+        out = np.full((CANVAS_H, CANVAS_W, 3), bgr, dtype=np.uint8)
+        if self.show_grid:
+            grid_col = (232, 235, 240) if self.bg_mode == "White" else (48, 36, 26)
+            for gx in range(0, CANVAS_W, 40):
+                cv2.line(out, (gx, 0), (gx, CANVAS_H), grid_col, 1)
+            for gy in range(0, CANVAS_H, 40):
+                cv2.line(out, (0, gy), (CANVAS_W, gy), grid_col, 1)
+        alpha = (self.layer[:, :, 3:4].astype(np.float32)) / 255.0
+        rgb = self.layer[:, :, :3].astype(np.float32)
+        out = (rgb * alpha + out.astype(np.float32) * (1.0 - alpha)).astype(np.uint8)
+        return out
+
+    # Mouse events
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if not self.mouse_mode and self.hand_active:
+            return
+        cx, cy = self._widget_to_canvas(event.position().x(), event.position().y())
+        if self.tool == "text":
+            self.request_text_input.emit(cx, cy)
+            return
+        if self.tool == "shape":
+            self.mouse_down = True
+            self.shape_start = (cx, cy)
+            self.shape_preview_end = (cx, cy)
+            self.update()
+            return
+        if self.tool in ("draw", "eraser", "spray", "crayon"):
+            self.push_undo()
+            self.mouse_down = True
+            self.prev_m = self.apply_stroke(cx, cy, None)
+
+    def mouseMoveEvent(self, event):
+        if not self.mouse_down:
+            return
+        cx, cy = self._widget_to_canvas(event.position().x(), event.position().y())
+        if self.tool == "shape" and self.shape_start is not None:
+            self.shape_preview_end = (cx, cy)
+            self.update()
+            return
+        self.prev_m = self.apply_stroke(cx, cy, self.prev_m)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self.tool == "shape" and self.shape_start is not None and self.shape_preview_end is not None:
+            self.push_undo()
+            self.has_drawn = True
+            col = self._color_bgra(255)
+            th = max(2, self.brush_size // 2 + 1)
+            x1, y1 = self.shape_start
+            x2, y2 = self.shape_preview_end
+            if self.shape_kind == "rect":
+                cv2.rectangle(self.layer, (x1, y1), (x2, y2), col, th, cv2.LINE_AA)
+            elif self.shape_kind == "circle":
+                rad = int(math.hypot(x2 - x1, y2 - y1))
+                cv2.circle(self.layer, (x1, y1), rad, col, th, cv2.LINE_AA)
+            else:
+                cv2.line(self.layer, (x1, y1), (x2, y2), col, th, cv2.LINE_AA)
+            self.shape_start = None
+            self.shape_preview_end = None
+            self.update()
+        self.mouse_down = False
+        self.prev_m = None
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = self._canvas_rect_in_widget()
+        dark = self.bg_mode == "Dark"
+        bg = QColor("#0F172A") if dark else QColor("#FFFFFF")
+
+        # Clip to rounded white/dark card
+        clip = QPainterPath()
+        clip.addRoundedRect(r, 12, 12)
+        p.save()
+        p.setClipPath(clip)
+        p.fillRect(r, bg)
+
+        # Optional subtle grid
+        if self.show_grid:
+            p.setPen(QPen(QColor("#1E293B") if dark else QColor("#E5E7EB"), 1))
+            step = 36
+            x = int(r.x()) + step
+            while x < r.right():
+                p.drawLine(x, int(r.top()), x, int(r.bottom()))
+                x += step
+            y = int(r.y()) + step
+            while y < r.bottom():
+                p.drawLine(int(r.left()), y, int(r.right()), y)
+                y += step
+
+        # Drawing layer (zoomed center crop)
+        zw = max(1, int(CANVAS_W / self.zoom))
+        zh = max(1, int(CANVAS_H / self.zoom))
+        ox = max(0, (CANVAS_W - zw) // 2)
+        oy = max(0, (CANVAS_H - zh) // 2)
+        crop = np.ascontiguousarray(self.layer[oy:oy + zh, ox:ox + zw])
+        rgba = cv2.cvtColor(crop, cv2.COLOR_BGRA2RGBA)
+        qimg = QImage(rgba.data, rgba.shape[1], rgba.shape[0], rgba.strides[0], QImage.Format.Format_RGBA8888)
+        p.drawImage(r, qimg)
+
+        # Placeholder when empty and not actively drawing with hand
+        if not self.has_drawn and not self.hand_active and not self.mouse_down and self.shape_start is None:
+            cx, cy = r.center().x(), r.center().y()
+            pm = self.hand_hero_pm_dark if dark else self.hand_hero_pm
+            p.drawPixmap(int(cx - pm.width() / 2), int(cy - 106), pm)
+            title_font = QFont("Segoe UI", 22, QFont.Weight.Bold)
+            p.setFont(title_font)
+            p.setPen(QColor("#F8FAFC") if dark else QColor("#111827"))
+            p.drawText(QRectF(r.x(), cy - 6, r.width(), 38), Qt.AlignmentFlag.AlignCenter, "Draw in the Air")
+            sub_font = QFont("Segoe UI", 13)
+            p.setFont(sub_font)
+            p.setPen(QColor("#94A3B8") if dark else QColor("#6B7280"))
+            p.drawText(QRectF(r.x(), cy + 32, r.width(), 28), Qt.AlignmentFlag.AlignCenter, "Move your hand to start drawing...")
+
+        # Live shape drag preview
+        if self.shape_start is not None and self.shape_preview_end is not None:
+            def to_w(pt):
+                nx = (pt[0] - ox) / max(1.0, zw)
+                ny = (pt[1] - oy) / max(1.0, zh)
+                return QPointF(r.x() + nx * r.width(), r.y() + ny * r.height())
+
+            p.setPen(QPen(QColor(self.color_hex), max(2, self.brush_size // 2 + 1)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            w1, w2 = to_w(self.shape_start), to_w(self.shape_preview_end)
+            if self.shape_kind == "rect":
+                p.drawRect(QRectF(w1, w2).normalized())
+            elif self.shape_kind == "circle":
+                p.drawEllipse(w1, math.hypot(w2.x() - w1.x(), w2.y() - w1.y()), math.hypot(w2.x() - w1.x(), w2.y() - w1.y()))
+            else:
+                p.drawLine(w1, w2)
+
+        # Hand cursor ring + thumb dot + pinch highlight
+        if self.cursor_canvas is not None and self.drawing_enabled:
+            nx = (self.cursor_canvas[0] - ox) / max(1.0, zw)
+            ny = (self.cursor_canvas[1] - oy) / max(1.0, zh)
+            cpos = QPointF(r.x() + nx * r.width(), r.y() + ny * r.height())
+            ring_col = QColor("#2563EB") if self.is_pinching else QColor(self.color_hex)
+            rad = max(8, self.brush_size + 5)
+            p.setPen(QPen(ring_col, 2.2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(cpos, rad, rad)
+            p.setBrush(ring_col)
+            p.drawEllipse(cpos, 3, 3)
+
+            if self.thumb_canvas is not None:
+                tnx = (self.thumb_canvas[0] - ox) / max(1.0, zw)
+                tny = (self.thumb_canvas[1] - oy) / max(1.0, zh)
+                tpos = QPointF(r.x() + tnx * r.width(), r.y() + tny * r.height())
+                p.setPen(QPen(ring_col, 1.5 if self.is_pinching else 1.0, Qt.PenStyle.DashLine))
+                p.drawLine(tpos, cpos)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(ring_col if self.is_pinching else QColor("#64748B"))
+                p.drawEllipse(tpos, 4.5, 4.5)
+
+        # Subtle PiP webcam preview in bottom-right corner when active
+        if self.cam_frame_bgr is not None and self.drawing_enabled:
+            pw, ph = 188, 141
+            pr = QRectF(r.right() - pw - 14, r.bottom() - ph - 14, pw, ph)
+            pip_clip = QPainterPath()
+            pip_clip.addRoundedRect(pr, 10, 10)
+            preview = self.cam_frame_bgr.copy()
+            if self.lm_norm is not None:
+                pts = [(int(lx * CAM_W), int(ly * CAM_H)) for lx, ly in self.lm_norm]
+                overlay = preview.copy()
+                for a, b in HAND_CONNECTIONS:
+                    if a < len(pts) and b < len(pts):
+                        cv2.line(overlay, pts[a], pts[b], (235, 99, 37), 2, cv2.LINE_AA)
+                for idx, pt in enumerate(pts):
+                    cv2.circle(overlay, pt, 4 if idx in (4, 8) else 2, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.addWeighted(overlay, 0.72, preview, 0.28, 0, preview)
+            rgb = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
+            cam_img = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888)
+            p.save()
+            p.setClipPath(pip_clip)
+            p.drawImage(pr, cam_img)
+            p.restore()
+            p.setPen(QPen(QColor("#CBD5E1"), 1.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(pr, 10, 10)
+
+        p.restore()
+        # Subtle card border
+        p.setPen(QPen(QColor("#334155") if dark else QColor("#E5E7EB"), 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, 12, 12)
+
+
+# ---------------------------------------------------------------------------
+# Main Window (Modern Light Desktop Widget Shell)
+# ---------------------------------------------------------------------------
+QSS = """
+QMainWindow, QWidget#root {
+    background-color: #F8FAFC;
+    font-family: 'Segoe UI', Arial, sans-serif;
+    color: #111827;
+}
+QFrame#headerBar {
+    background-color: #FFFFFF;
+    border-bottom: 1px solid #E5E7EB;
+}
+QFrame#leftRail {
+    background-color: #FFFFFF;
+    border: 1px solid #E5E7EB;
+    border-radius: 14px;
+}
+QFrame#card {
+    background-color: #FFFFFF;
+    border: 1px solid #E5E7EB;
+    border-radius: 14px;
+}
+QFrame#statusBar {
+    background-color: #FFFFFF;
+    border-top: 1px solid #E5E7EB;
+}
+QLabel#appTitle {
+    font-size: 19px;
+    font-weight: 700;
+    color: #111827;
+}
+QLabel#cardTitle {
+    font-size: 15px;
+    font-weight: 700;
+    color: #111827;
+}
+QLabel#fieldLabel {
+    font-size: 13px;
+    font-weight: 500;
+    color: #374151;
+}
+QLabel#sizeBadge {
+    background-color: #FFFFFF;
+    border: 1px solid #E5E7EB;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #111827;
+}
+QPushButton#headerChip {
+    background-color: #F8FAFC;
+    border: 1px solid #E5E7EB;
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 500;
+    color: #374151;
+}
+QPushButton#headerChip:hover {
+    background-color: #EFF6FF;
+    border-color: #BFDBFE;
+    color: #1D4ED8;
+}
+QPushButton#headerChip:checked {
+    background-color: #DBEAFE;
+    border-color: #93C5FD;
+    color: #1E3A8A;
+}
+QPushButton#miniRailBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 5px 2px;
+    font-size: 10px;
+    font-weight: 500;
+    color: #374151;
+}
+QPushButton#miniRailBtn:hover {
+    background-color: #F1F5F9;
+    color: #111827;
+}
+QPushButton#ctaBtn {
+    background-color: #2563EB;
+    border: none;
+    border-radius: 12px;
+    padding: 14px 18px;
+    font-size: 15px;
+    font-weight: 600;
+    color: #FFFFFF;
+}
+QPushButton#ctaBtn:hover {
+    background-color: #1D4ED8;
+}
+QPushButton#ctaBtn[active="true"] {
+    background-color: #0F172A;
+}
+QPushButton#ctaBtn[active="true"]:hover {
+    background-color: #1E293B;
+}
+QComboBox#bgCombo {
+    background-color: #FFFFFF;
+    border: 1px solid #E5E7EB;
+    border-radius: 8px;
+    padding: 5px 12px;
+    min-width: 104px;
+    font-size: 13px;
+    color: #111827;
+}
+QComboBox#bgCombo QAbstractItemView {
+    background-color: #FFFFFF;
+    border: 1px solid #E5E7EB;
+    selection-background-color: #DBEAFE;
+    selection-color: #1E3A8A;
+}
+QSlider::groove:horizontal {
+    background: #E2E8F0;
+    height: 6px;
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: #2563EB;
+    height: 6px;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #FFFFFF;
+    border: 2.5px solid #2563EB;
+    width: 16px;
+    height: 16px;
+    margin: -6px 0;
+    border-radius: 9px;
+}
+QCheckBox::indicator {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    border: 1.5px solid #CBD5E1;
+    background: #FFFFFF;
+}
+QCheckBox::indicator:checked {
+    background: #2563EB;
+    border-color: #2563EB;
+}
+QPushButton#customColorBtn {
+    background: #F8FAFC;
+    border: 1px dashed #CBD5E1;
+    border-radius: 14px;
+    color: #6B7280;
+    font-size: 16px;
+    font-weight: 600;
+}
+QPushButton#customColorBtn:hover {
+    border-color: #2563EB;
+    color: #2563EB;
+}
+"""
+
+
+class AirCanvasWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Air Canvas")
+        self.resize(1280, 740)
+        self.setMinimumSize(1020, 620)
+        self.setWindowIcon(QIcon(_svg_pixmap(SVG_APP_LOGO, 32)))
+
+        self.save_count = 0
+        self.cam_connected = False
+        self.cam_status_text = "Connecting camera..."
+        self.fps = 0.0
+        self.color_idx = 0
+        self.drawing_active = False
+        self.last_lm_norm = None
+        self.missing_frames = 0
+        self.prev_zoom_dist = 0.0
+        self.pinch_latched = False
+        self.hand_stroke_started = False
+
+        self.smoother = CursorSmoother(history_len=5, ema_alpha=0.25)
+        self.debouncer = GestureDebouncer(required_frames=GESTURE_DEBOUNCE_FRAMES)
+
+        self._build_ui()
+        self._setup_shortcuts()
+        self.setStyleSheet(QSS)
+        self._update_status_bar()
+
+        # Background camera + MediaPipe worker thread
+        self.worker = HandCameraWorker(MODEL_PATH, self)
+        self.worker.frame_ready.connect(self._on_camera_frame)
+        self.worker.camera_status.connect(self._on_camera_status)
+        self.worker.start()
+
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # ---- Top Header Bar ----
+        header = QFrame()
+        header.setObjectName("headerBar")
+        header.setFixedHeight(56)
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(18, 0, 18, 0)
+        hl.setSpacing(10)
+
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(_svg_pixmap(SVG_APP_LOGO, 28))
+        hl.addWidget(logo_lbl)
+        title_lbl = QLabel("Air Canvas")
+        title_lbl.setObjectName("appTitle")
+        hl.addWidget(title_lbl)
+        hl.addStretch()
+
+        self.btn_mouse_mode = QPushButton("Mouse Mode: ON")
+        self.btn_mouse_mode.setObjectName("headerChip")
+        self.btn_mouse_mode.setCheckable(True)
+        self.btn_mouse_mode.setChecked(True)
+        self.btn_mouse_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mouse_mode.clicked.connect(self._toggle_mouse_mode)
+        hl.addWidget(self.btn_mouse_mode)
+
+        btn_save = QPushButton("Save PNG")
+        btn_save.setObjectName("headerChip")
+        btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_save.clicked.connect(self._save_png)
+        hl.addWidget(btn_save)
+
+        btn_3d = QPushButton("3D View")
+        btn_3d.setObjectName("headerChip")
+        btn_3d.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_3d.clicked.connect(self._convert_to_3d)
+        hl.addWidget(btn_3d)
+
+        btn_help = QPushButton("Help (H)")
+        btn_help.setObjectName("headerChip")
+        btn_help.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_help.clicked.connect(self._show_help)
+        hl.addWidget(btn_help)
+
+        outer.addWidget(header)
+
+        # ---- Main Workspace (Left Rail + Center Canvas + Right Panel) ----
+        body = QWidget()
+        bl = QHBoxLayout(body)
+        bl.setContentsMargins(16, 16, 16, 14)
+        bl.setSpacing(14)
+
+        # Left Tool Rail (~92px)
+        rail = QFrame()
+        rail.setObjectName("leftRail")
+        rail.setFixedWidth(92)
+        rl = QVBoxLayout(rail)
+        rl.setContentsMargins(8, 10, 8, 10)
+        rl.setSpacing(4)
+
+        self.rail_buttons = {}
+        for tid, label, body_svg in [
+            ("select", "Select", SVG_SELECT),
+            ("draw", "Draw", SVG_DRAW),
+            ("shape", "Shape", SVG_SHAPE),
+            ("text", "Text", SVG_TEXT),
+            ("eraser", "Eraser", SVG_ERASER),
+        ]:
+            btn = RailToolButton(tid, label, body_svg)
+            btn.clicked.connect(lambda _checked, t=tid: self._select_tool(t))
+            rl.addWidget(btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+            self.rail_buttons[tid] = btn
+
+        btn_clear = RailToolButton("clear", "Clear", SVG_CLEAR)
+        btn_clear.setCheckable(False)
+        btn_clear.clicked.connect(self._clear_canvas)
+        rl.addWidget(btn_clear, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        rl.addStretch()
+
+        # Undo / Redo side-by-side at bottom of left rail
+        ur_row = QHBoxLayout()
+        ur_row.setSpacing(2)
+        btn_undo = QPushButton("Undo")
+        btn_undo.setObjectName("miniRailBtn")
+        btn_undo.setIcon(_svg_icon(SVG_UNDO, 18, "#374151"))
+        btn_undo.setIconSize(QSize(18, 18))
+        btn_undo.setToolTip("Undo (U / Ctrl+Z)")
+        btn_undo.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_undo.clicked.connect(self._undo)
+
+        btn_redo = QPushButton("Redo")
+        btn_redo.setObjectName("miniRailBtn")
+        btn_redo.setIcon(_svg_icon(SVG_REDO, 18, "#374151"))
+        btn_redo.setIconSize(QSize(18, 18))
+        btn_redo.setToolTip("Redo (Y / Ctrl+Y)")
+        btn_redo.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_redo.clicked.connect(self._redo)
+
+        # Stack icon above text via vertical mini buttons
+        for b, svg, txt in ((btn_undo, SVG_UNDO, "Undo"), (btn_redo, SVG_REDO, "Redo")):
+            b.setText("")
+            b.setIcon(QIcon())
+            b.setFixedSize(36, 46)
+            vb = QVBoxLayout(b)
+            vb.setContentsMargins(0, 4, 0, 2)
+            vb.setSpacing(1)
+            il = QLabel()
+            il.setPixmap(_svg_pixmap(svg, 18, "#374151"))
+            il.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            il.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            tl = QLabel(txt)
+            tl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tl.setStyleSheet("font-size: 9px; color: #374151;")
+            tl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            vb.addWidget(il)
+            vb.addWidget(tl)
+            ur_row.addWidget(b)
+        rl.addLayout(ur_row)
+        bl.addWidget(rail)
+
+        # Center Drawing Canvas
+        self.canvas = CanvasWidget()
+        self.canvas.request_text_input.connect(self._prompt_text)
+        bl.addWidget(self.canvas, stretch=1)
+
+        # Right Settings Panel (~308px)
+        right = QWidget()
+        right.setFixedWidth(308)
+        rpl = QVBoxLayout(right)
+        rpl.setContentsMargins(0, 0, 0, 0)
+        rpl.setSpacing(14)
+
+        # Card 1: Brush Settings
+        brush_card = QFrame()
+        brush_card.setObjectName("card")
+        bcl = QVBoxLayout(brush_card)
+        bcl.setContentsMargins(18, 16, 18, 18)
+        bcl.setSpacing(12)
+
+        bh = QHBoxLayout()
+        bh.setSpacing(8)
+        bi = QLabel()
+        bi.setPixmap(_svg_pixmap(SVG_BRUSH, 20, "#111827"))
+        bh.addWidget(bi)
+        bt = QLabel("Brush Settings")
+        bt.setObjectName("cardTitle")
+        bh.addWidget(bt)
+        bh.addStretch()
+        bcl.addLayout(bh)
+
+        col_lbl = QLabel("Color")
+        col_lbl.setObjectName("fieldLabel")
+        bcl.addWidget(col_lbl)
+
+        swatch_row = QHBoxLayout()
+        swatch_row.setSpacing(6)
+        self.swatches = []
+        for idx, (hex_c, name) in enumerate(PRESET_COLORS):
+            sw = ColorSwatch(hex_c, name)
+            sw.set_selected(idx == 0)
+            sw.clicked.connect(lambda _checked, i=idx, c=hex_c: self._set_color(c, i))
+            swatch_row.addWidget(sw)
+            self.swatches.append(sw)
+
+        btn_custom = QPushButton("+")
+        btn_custom.setObjectName("customColorBtn")
+        btn_custom.setFixedSize(28, 28)
+        btn_custom.setToolTip("Custom color")
+        btn_custom.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_custom.clicked.connect(self._pick_custom_color)
+        swatch_row.addWidget(btn_custom, alignment=Qt.AlignmentFlag.AlignVCenter)
+        swatch_row.addStretch()
+        bcl.addLayout(swatch_row)
+
+        sz_lbl = QLabel("Size")
+        sz_lbl.setObjectName("fieldLabel")
+        bcl.addWidget(sz_lbl)
+
+        sz_row = QHBoxLayout()
+        sz_row.setSpacing(12)
+        self.size_slider = QSlider(Qt.Orientation.Horizontal)
+        self.size_slider.setRange(BRUSH_MIN, BRUSH_MAX)
+        self.size_slider.setValue(5)
+        self.size_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.size_slider.valueChanged.connect(self._on_size_changed)
+        sz_row.addWidget(self.size_slider, stretch=1)
+
+        self.size_badge = QLabel("5 px")
+        self.size_badge.setObjectName("sizeBadge")
+        self.size_badge.setFixedWidth(60)
+        self.size_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sz_row.addWidget(self.size_badge)
+        bcl.addLayout(sz_row)
+        rpl.addWidget(brush_card)
+
+        # Card 2: Canvas Settings
+        canvas_card = QFrame()
+        canvas_card.setObjectName("card")
+        ccl = QVBoxLayout(canvas_card)
+        ccl.setContentsMargins(18, 16, 18, 18)
+        ccl.setSpacing(14)
+
+        ch = QHBoxLayout()
+        ch.setSpacing(8)
+        ci = QLabel()
+        ci.setPixmap(_svg_pixmap(SVG_MONITOR, 20, "#111827"))
+        ch.addWidget(ci)
+        ct = QLabel("Canvas")
+        ct.setObjectName("cardTitle")
+        ch.addWidget(ct)
+        ch.addStretch()
+        ccl.addLayout(ch)
+
+        bg_row = QHBoxLayout()
+        bg_lbl = QLabel("Background")
+        bg_lbl.setObjectName("fieldLabel")
+        bg_row.addWidget(bg_lbl)
+        bg_row.addStretch()
+        self.bg_combo = QComboBox()
+        self.bg_combo.setObjectName("bgCombo")
+        self.bg_combo.addItems(["White", "Dark"])
+        self.bg_combo.currentTextChanged.connect(self._on_bg_changed)
+        bg_row.addWidget(self.bg_combo)
+        ccl.addLayout(bg_row)
+
+        grid_row = QHBoxLayout()
+        grid_lbl = QLabel("Grid")
+        grid_lbl.setObjectName("fieldLabel")
+        grid_row.addWidget(grid_lbl)
+        grid_row.addStretch()
+        self.grid_check = QCheckBox()
+        self.grid_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.grid_check.toggled.connect(self._on_grid_toggled)
+        grid_row.addWidget(self.grid_check)
+        ccl.addLayout(grid_row)
+        rpl.addWidget(canvas_card)
+
+        # Primary CTA button
+        self.cta_btn = QPushButton("▶  Start Drawing")
+        self.cta_btn.setObjectName("ctaBtn")
+        self.cta_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cta_btn.clicked.connect(self._toggle_drawing)
+        rpl.addWidget(self.cta_btn)
+
+        rpl.addStretch()
+        bl.addWidget(right)
+        outer.addWidget(body, stretch=1)
+
+        # ---- Bottom Status Bar ----
+        status = QFrame()
+        status.setObjectName("statusBar")
+        status.setFixedHeight(36)
+        sl = QHBoxLayout(status)
+        sl.setContentsMargins(18, 0, 18, 0)
+        sl.setSpacing(8)
+
+        self.cam_dot = QLabel("●")
+        self.cam_dot.setStyleSheet("color: #EF4444; font-size: 13px;")
+        sl.addWidget(self.cam_dot)
+        self.cam_lbl = QLabel(self.cam_status_text)
+        self.cam_lbl.setStyleSheet("color: #EF4444; font-size: 12px; font-weight: 500;")
+        sl.addWidget(self.cam_lbl)
+
+        self.meta_lbl = QLabel("")
+        self.meta_lbl.setStyleSheet("color: #6B7280; font-size: 12px; margin-left: 14px;")
+        sl.addWidget(self.meta_lbl)
+
+        sl.addStretch()
+        ver_lbl = QLabel("Air Canvas v1.0")
+        ver_lbl.setStyleSheet("color: #6B7280; font-size: 12px;")
+        sl.addWidget(ver_lbl)
+        outer.addWidget(status)
+
+        # Default tool highlight matches mockup ("Select")
+        self._select_tool("select")
+
+    def _setup_shortcuts(self):
+        bindings = [
+            ("D", lambda: self._select_tool("draw")),
+            ("E", lambda: self._select_tool("eraser")),
+            ("S", lambda: self._select_tool("spray")),
+            ("C", lambda: self._select_tool("crayon")),
+            ("B", self._cycle_color),
+            ("+", lambda: self._adjust_size(2)),
+            ("=", lambda: self._adjust_size(2)),
+            ("-", lambda: self._adjust_size(-2)),
+            ("Z", lambda: self._adjust_zoom(0.1)),
+            ("X", lambda: self._adjust_zoom(-0.1)),
+            ("P", self._save_png),
+            ("3", self._convert_to_3d),
+            ("H", self._show_help),
+            ("M", self._toggle_mouse_mode),
+            ("U", self._undo),
+            ("Ctrl+Z", self._undo),
+            ("Y", self._redo),
+            ("Ctrl+Y", self._redo),
+            ("Q", self.close),
+            ("Escape", self.close),
+        ]
+        for key, fn in bindings:
+            sc = QShortcut(QKeySequence(key), self)
+            sc.activated.connect(fn)
+
+    # ---- Actions ----
+    def _select_tool(self, tool_id):
+        if tool_id == "shape" and self.canvas.tool == "shape":
+            order = ["rect", "circle", "line"]
+            self.canvas.shape_kind = order[(order.index(self.canvas.shape_kind) + 1) % len(order)]
+        self.canvas.tool = tool_id
+        for tid, btn in self.rail_buttons.items():
+            btn.setChecked(tid == tool_id)
+        self._update_status_bar()
+
+    def _set_color(self, hex_color, idx=None):
+        self.canvas.color_hex = hex_color
+        if idx is not None:
+            self.color_idx = idx
+        for i, sw in enumerate(self.swatches):
+            sw.set_selected(sw.hex_color.lower() == hex_color.lower())
+        if self.canvas.tool == "eraser":
+            self._select_tool("draw")
+        self._update_status_bar()
+
+    def _pick_custom_color(self):
+        c = QColorDialog.getColor(QColor(self.canvas.color_hex), self, "Pick Brush Color")
+        if c.isValid():
+            self._set_color(c.name())
+
+    def _cycle_color(self):
+        self.color_idx = (self.color_idx + 1) % len(PRESET_COLORS)
+        self._set_color(PRESET_COLORS[self.color_idx][0], self.color_idx)
+
+    def _on_size_changed(self, value):
+        self.canvas.brush_size = value
+        self.size_badge.setText(f"{value} px")
+        self._update_status_bar()
+
+    def _adjust_size(self, delta):
+        self.size_slider.setValue(max(BRUSH_MIN, min(BRUSH_MAX, self.size_slider.value() + delta)))
+
+    def _adjust_zoom(self, delta):
+        self.canvas.zoom = max(0.6, min(2.5, round(self.canvas.zoom + delta, 2)))
+        self.canvas.update()
+        self._update_status_bar()
+
+    def _on_bg_changed(self, text):
+        self.canvas.bg_mode = text
+        self.canvas.update()
+
+    def _on_grid_toggled(self, checked):
+        self.canvas.show_grid = checked
+        self.canvas.update()
+
+    def _toggle_mouse_mode(self):
+        self.canvas.mouse_mode = not self.canvas.mouse_mode
+        self.btn_mouse_mode.setChecked(self.canvas.mouse_mode)
+        self.btn_mouse_mode.setText(f"Mouse Mode: {'ON' if self.canvas.mouse_mode else 'OFF'}")
+        self._update_status_bar()
+
+    def _toggle_drawing(self):
+        self.drawing_active = not self.drawing_active
+        self.canvas.drawing_enabled = self.drawing_active
+        if self.drawing_active:
+            self.cta_btn.setText("⏸  Stop Drawing")
+            self.cta_btn.setProperty("active", True)
+            if self.canvas.tool == "select":
+                self._select_tool("draw")
+        else:
+            self.cta_btn.setText("▶  Start Drawing")
+            self.cta_btn.setProperty("active", False)
+            self.canvas.prev_f = None
+            self.hand_stroke_started = False
+            self.canvas.cursor_canvas = None
+            self.canvas.thumb_canvas = None
+        self.cta_btn.style().unpolish(self.cta_btn)
+        self.cta_btn.style().polish(self.cta_btn)
+        self.canvas.update()
+        self._update_status_bar()
+
+    def _clear_canvas(self):
+        self.canvas.clear_canvas()
+
+    def _undo(self):
+        self.canvas.undo()
+
+    def _redo(self):
+        self.canvas.redo()
+
+    def _prompt_text(self, cx, cy):
+        text, ok = QInputDialog.getText(self, "Add Text", "Enter text to place on canvas:")
+        if ok and text:
+            self.canvas.draw_text_at(cx, cy, text)
+
+    def _save_png(self):
+        filename = os.path.join(BASE_DIR, f"aircanvas_{self.save_count}.png")
+        img = self.canvas.render_export_bgr()
+        cv2.imwrite(filename, img)
+        print(f"Saved: {filename}")
+        self.save_count += 1
+        box = QMessageBox(self)
+        box.setWindowTitle("Image Saved")
+        box.setText(f"Saved {os.path.basename(filename)}")
+        btn_3d = box.addButton("Convert to 3D", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Keep Drawing", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == btn_3d:
+            self._convert_to_3d()
+
+    def _convert_to_3d(self):
+        pts = extract_contour_points(self.canvas.layer)
+        if pts is not None and export_points_to_json(pts):
+            open_3d_viewer()
+        else:
+            QMessageBox.information(self, "3D Viewer", "Draw a shape on the canvas first before converting to 3D.")
+
+    def _show_help(self):
+        msg = (
+            "<b>Keyboard Shortcuts</b><br>"
+            "D / E / S / C : Draw / Eraser / Spray / Crayon<br>"
+            "B : Cycle color &nbsp;|&nbsp; + / - : Brush size<br>"
+            "Z / X : Zoom in / out &nbsp;|&nbsp; M : Toggle Mouse Mode<br>"
+            "U / Ctrl+Z : Undo &nbsp;|&nbsp; Y / Ctrl+Y : Redo<br>"
+            "P : Save PNG &nbsp;|&nbsp; 3 : Convert to 3D viewer<br>"
+            "H : Help &nbsp;|&nbsp; Q / Esc : Quit<br><br>"
+            "<b>Finger Gestures</b> (click <i>Start Drawing</i>)<br>"
+            "Index up only : Draw<br>"
+            "Index + Middle up : Select / hover (pen lifted)<br>"
+            "Thumb + Index pinch (&lt;35px norm) : Click / pause toggle<br>"
+            "3 fingers up : Pinch to zoom<br>"
+            "Open palm (5) : Pause &nbsp;|&nbsp; Fist : Idle"
+        )
+        QMessageBox.information(self, "Air Canvas — Controls & Gestures", msg)
+
+    def _on_camera_status(self, connected: bool, message: str):
+        self.cam_connected = connected
+        self.cam_status_text = message
+        col = "#16A34A" if connected else "#EF4444"
+        self.cam_dot.setStyleSheet(f"color: {col}; font-size: 13px;")
+        self.cam_lbl.setStyleSheet(f"color: {col}; font-size: 12px; font-weight: 500;")
+        self.cam_lbl.setText(message)
+
+    def _update_status_bar(self):
+        mode = "Finger" if (self.drawing_active and self.canvas.hand_active) else "Mouse"
+        tool_disp = self.canvas.tool.capitalize()
+        if self.canvas.tool == "shape":
+            tool_disp += f" ({self.canvas.shape_kind})"
+        self.meta_lbl.setText(f"{tool_disp}  ·  Mode: {mode}  ·  Zoom: {self.canvas.zoom:.1f}x  ·  {int(self.fps)} FPS")
+
+    # ---- Camera / Hand Tracking Slot ----
+    def _on_camera_frame(self, frame_bgr, lm_norm, fps):
+        # Skip heavy canvas updates when minimized
+        if self.isMinimized():
+            return
+        self.fps = fps
+        self.canvas.cam_frame_bgr = frame_bgr
+
+        if lm_norm is not None:
+            self.last_lm_norm = lm_norm
+            self.missing_frames = 0
+        else:
+            self.missing_frames += 1
+            if self.missing_frames > MAX_LANDMARK_PERSIST_FRAMES:
+                self.last_lm_norm = None
+                self.smoother.reset()
+                self.debouncer.update("IDLE")
+
+        self.canvas.lm_norm = self.last_lm_norm
+        self.canvas.hand_active = self.last_lm_norm is not None
+
+        if self.drawing_active and self.last_lm_norm is not None:
+            lm_px = [(int(round(lx * CAM_W)), int(round(ly * CAM_H))) for lx, ly in self.last_lm_norm]
+            raw_state, pinch_dist = classify_gesture(lm_px)
+            state = self.debouncer.update(raw_state)
+            self.canvas.gesture_state = state
+            is_pinch = pinch_dist < PINCH_CLICK_PX
+            self.canvas.is_pinching = is_pinch
+            if pinch_dist > PINCH_RELEASE_PX:
+                self.pinch_latched = False
+
+            raw_cx = self.last_lm_norm[8][0] * CANVAS_W
+            raw_cy = self.last_lm_norm[8][1] * CANVAS_H
+            sx, sy = self.smoother.update(raw_cx, raw_cy, time.monotonic())
+            self.canvas.cursor_canvas = (sx, sy)
+            self.canvas.thumb_canvas = (
+                int(round(self.last_lm_norm[4][0] * CANVAS_W)),
+                int(round(self.last_lm_norm[4][1] * CANVAS_H)),
+            )
+
+            if state == "ZOOM":
+                self.canvas.prev_f = None
+                self.hand_stroke_started = False
+                if self.prev_zoom_dist > 0:
+                    delta = pinch_dist - self.prev_zoom_dist
+                    if abs(delta) > 3.5:
+                        self.canvas.zoom = max(0.6, min(2.5, self.canvas.zoom + delta * 0.003))
+                self.prev_zoom_dist = pinch_dist
+            else:
+                self.prev_zoom_dist = 0.0
+
+            if state == "DRAW" and self.canvas.tool in ("draw", "eraser", "spray", "crayon"):
+                if not self.hand_stroke_started:
+                    self.canvas.push_undo()
+                    self.hand_stroke_started = True
+                self.canvas.prev_f = self.canvas.apply_stroke(sx, sy, self.canvas.prev_f)
+            else:
+                self.canvas.prev_f = None
+                self.hand_stroke_started = False
+                if state == "SELECT" and is_pinch and not self.pinch_latched:
+                    self.pinch_latched = True
+        else:
+            self.canvas.cursor_canvas = None
+            self.canvas.thumb_canvas = None
+            self.canvas.prev_f = None
+            self.hand_stroke_started = False
+            self.prev_zoom_dist = 0.0
+
+        self.canvas.update()
+        self._update_status_bar()
+
+    def changeEvent(self, event):
+        if event.type() == event.Type.WindowStateChange and hasattr(self, "worker"):
+            self.worker.set_paused(self.isMinimized())
+        super().changeEvent(event)
+
+    def closeEvent(self, event):
+        if hasattr(self, "worker"):
+            self.worker.stop()
         if _http_server is not None:
             _http_server.shutdown()
+        super().closeEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Air Canvas")
+    win = AirCanvasWindow()
+    win.show()
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
